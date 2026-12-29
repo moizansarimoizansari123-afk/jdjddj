@@ -1,0 +1,1114 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Player, type PlayerRef } from '@remotion/player';
+import {
+  Box,
+  Download,
+  Grid3X3,
+  ImagePlus,
+  Monitor,
+  Palette,
+  RotateCcw,
+  Shuffle,
+  Smartphone,
+  Sun,
+  Volume2,
+  X,
+} from 'lucide-react';
+import {
+  RubikMosaicComposition,
+  type RubikMosaicCompositionProps,
+} from '../remotion/RubikMosaicComposition';
+import {
+  DEFAULT_RUBIK_CONFIG,
+  RUBIK_COLORS,
+  RUBIK_GRID_OPTIONS,
+  RUBIK_LIGHTING_OPTIONS,
+  RUBIK_PACE_OPTIONS,
+  RUBIK_SAMPLE_IMAGES,
+  getAutoRubikDurationSec,
+  quantizeImageToRubikMosaic,
+  type RubikColorKey,
+  type RubikCubeDim,
+  type RubikDarkMapping,
+  type RubikExportQuality,
+  type RubikLightingId,
+  type RubikMosaicConfig,
+  type RubikOrientation,
+  type RubikQuantizeMode,
+  type RubikSolvePace,
+  type RubikThemeId,
+} from '../data/rubikMosaicTypes';
+import { drawSeatedRubikCubeFlat } from '../remotion/rubikRenderer3D';
+
+type StudioTab = 'studio' | 'blueprint';
+
+interface ExportStatus {
+  status: 'idle' | 'rendering' | 'ready' | 'error';
+  progress: number;
+  stage: string;
+  jobId: number | null;
+  orientation: RubikOrientation;
+  fileSizeBytes: number;
+  error: string | null;
+  completedChunks: number;
+  totalChunks: number;
+  completedFrames?: number;
+  totalFrames?: number;
+}
+
+const FPS = 30;
+const STORAGE_KEY = 'rubik_mosaic_video_studio_v4';
+const PLAYER_COMPONENT = RubikMosaicComposition as unknown as React.FC<Record<string, unknown>>;
+const PLAYER_STYLE: React.CSSProperties = { width: '100%', height: '100%', borderRadius: 8 };
+
+function makeRandomSeed(): number {
+  return Math.floor(Math.random() * 900_000_000) + 10_000;
+}
+
+function formatClock(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function loadSavedConfig(): RubikMosaicConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_RUBIK_CONFIG };
+    const parsed = JSON.parse(raw) as Partial<RubikMosaicConfig>;
+    const cols =
+      typeof parsed.cols === 'number' && parsed.cols >= 2 && parsed.cols <= 20
+        ? Math.round(parsed.cols)
+        : DEFAULT_RUBIK_CONFIG.cols;
+    const rows =
+      typeof parsed.rows === 'number' && parsed.rows >= 2 && parsed.rows <= 20
+        ? Math.round(parsed.rows)
+        : DEFAULT_RUBIK_CONFIG.rows;
+    const solvePace: RubikSolvePace =
+      parsed.solvePace === 'calm' || parsed.solvePace === 'brisk' ? parsed.solvePace : 'natural';
+    const scrambleSeed =
+      typeof parsed.scrambleSeed === 'number' && Number.isFinite(parsed.scrambleSeed)
+        ? Math.floor(parsed.scrambleSeed)
+        : DEFAULT_RUBIK_CONFIG.scrambleSeed;
+    return {
+      imageUrl:
+        typeof parsed.imageUrl === 'string' && parsed.imageUrl.trim()
+          ? parsed.imageUrl
+          : DEFAULT_RUBIK_CONFIG.imageUrl,
+      imageLabel:
+        typeof parsed.imageLabel === 'string' && parsed.imageLabel.trim()
+          ? parsed.imageLabel
+          : DEFAULT_RUBIK_CONFIG.imageLabel,
+      cols,
+      rows,
+      cubeDim: parsed.cubeDim === 3 ? 3 : 6,
+      scrambleSeed,
+      theme: parsed.theme === 'warm-oak' ? 'warm-oak' : 'black-marble',
+      showGridNumbers: parsed.showGridNumbers !== false,
+      showNotationHud: parsed.showNotationHud === true,
+      lighting:
+        parsed.lighting === 'golden-hour' || parsed.lighting === 'soft-daylight'
+          ? parsed.lighting
+          : 'warm-studio',
+      frameThickness:
+        typeof parsed.frameThickness === 'number'
+          ? Math.max(16, Math.min(36, Math.round(parsed.frameThickness)))
+          : DEFAULT_RUBIK_CONFIG.frameThickness,
+      cubeGap:
+        typeof parsed.cubeGap === 'number' && Number.isFinite(parsed.cubeGap)
+          ? Math.max(0, Math.min(14, parsed.cubeGap))
+          : DEFAULT_RUBIK_CONFIG.cubeGap,
+      solvePace,
+      quantizeMode: parsed.quantizeMode === 'dither' ? 'dither' : 'nearest',
+      darkMapping: parsed.darkMapping === 'black' ? 'black' : 'blue',
+      contrast:
+        typeof parsed.contrast === 'number' && Number.isFinite(parsed.contrast)
+          ? Math.max(0.75, Math.min(1.65, parsed.contrast))
+          : DEFAULT_RUBIK_CONFIG.contrast,
+      imageZoom:
+        typeof parsed.imageZoom === 'number' && Number.isFinite(parsed.imageZoom)
+          ? Math.max(1.0, Math.min(1.6, parsed.imageZoom))
+          : DEFAULT_RUBIK_CONFIG.imageZoom,
+      cameraTracking: parsed.cameraTracking === true,
+      exportQuality: parsed.exportQuality === '4k' ? '4k' : '1080p',
+      musicVolume:
+        typeof parsed.musicVolume === 'number' && Number.isFinite(parsed.musicVolume)
+          ? Math.max(0, Math.min(1, parsed.musicVolume))
+          : DEFAULT_RUBIK_CONFIG.musicVolume,
+      durationSec: getAutoRubikDurationSec(cols, rows, solvePace, scrambleSeed),
+      orientation: parsed.orientation === 'vertical' ? 'vertical' : 'landscape',
+    };
+  } catch {
+    return { ...DEFAULT_RUBIK_CONFIG };
+  }
+}
+
+async function compressUploadedImage(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file'));
+    reader.onload = () => {
+      const src = typeof reader.result === 'string' ? reader.result : '';
+      if (!src) {
+        reject(new Error('Invalid image data'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => reject(new Error('Could not decode uploaded image'));
+      img.onload = () => {
+        const maxSide = 1400;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(src);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.92));
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+const MosaicBlueprintPreview: React.FC<{
+  imageUrl: string;
+  cols: number;
+  rows: number;
+  cubeDim: RubikCubeDim;
+  quantizeMode: RubikQuantizeMode;
+  darkMapping: RubikDarkMapping;
+  contrast: number;
+  imageZoom: number;
+  onCounts?: (counts: Record<RubikColorKey, number>) => void;
+}> = ({ imageUrl, cols, rows, cubeDim, quantizeMode, darkMapping, contrast, imageZoom, onCounts }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (!active) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const cell = Math.max(30, Math.min(54, Math.floor(460 / Math.max(cols, rows))));
+      const W = cols * cell;
+      const H = rows * cell;
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const { cubeStickers, colorCounts } = quantizeImageToRubikMosaic(img, cols, rows, {
+        cubeDim,
+        quantizeMode,
+        darkMapping,
+        contrast,
+        imageZoom,
+      });
+      onCounts?.(colorCounts);
+
+      ctx.fillStyle = '#121417';
+      ctx.fillRect(0, 0, W, H);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const stickers = cubeStickers[r * cols + c];
+          drawSeatedRubikCubeFlat(ctx, c * cell, r * cell, cell, stickers, 0.85, cubeDim);
+        }
+      }
+    };
+    img.src = imageUrl;
+    return () => {
+      active = false;
+    };
+  }, [imageUrl, cols, rows, cubeDim, quantizeMode, darkMapping, contrast, imageZoom, onCounts]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="max-w-full max-h-[520px] rounded-md shadow-2xl border border-[#8f663c]/50"
+    />
+  );
+};
+
+export const RubikMosaicStudio: React.FC = () => {
+  const [tab, setTab] = useState<StudioTab>('studio');
+  const [config, setConfig] = useState<RubikMosaicConfig>(loadSavedConfig);
+  const [bgmUrl, setBgmUrl] = useState<string>('/assets/puzzle/bgm_purpose.mp3');
+  const [bgmBusy, setBgmBusy] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<ExportStatus>({
+    status: 'idle',
+    progress: 0,
+    stage: '',
+    jobId: null,
+    orientation: 'landscape',
+    fileSizeBytes: 0,
+    error: null,
+    completedChunks: 0,
+    totalChunks: 0,
+  });
+  const [blueprintCounts, setBlueprintCounts] = useState<Record<RubikColorKey, number> | null>(null);
+
+  const playerRef = useRef<PlayerRef | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const musicInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    } catch {
+      // ignore storage quota
+    }
+  }, [config]);
+
+  const updateConfig = useCallback((patch: Partial<RubikMosaicConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const totalCubes = config.cols * config.rows;
+  const totalStickers = totalCubes * config.cubeDim * config.cubeDim;
+  const activePace =
+    RUBIK_PACE_OPTIONS.find((p) => p.id === config.solvePace) ?? RUBIK_PACE_OPTIONS[1];
+
+  const isVertical = config.orientation === 'vertical';
+  const compWidth = isVertical ? 720 : 1280;
+  const compHeight = isVertical ? 1280 : 720;
+  const durationInFrames = Math.max(FPS * 4, Math.round(config.durationSec * FPS));
+
+  const playerInputProps = useMemo<RubikMosaicCompositionProps>(
+    () => ({
+      imageUrl: config.imageUrl,
+      imageLabel: config.imageLabel,
+      cols: config.cols,
+      rows: config.rows,
+      cubeDim: config.cubeDim,
+      scrambleSeed: config.scrambleSeed,
+      theme: config.theme,
+      showGridNumbers: config.showGridNumbers,
+      showNotationHud: config.showNotationHud,
+      lighting: config.lighting,
+      frameThickness: config.frameThickness,
+      cubeGap: config.cubeGap,
+      solvePace: config.solvePace,
+      quantizeMode: config.quantizeMode,
+      darkMapping: config.darkMapping,
+      contrast: config.contrast,
+      imageZoom: config.imageZoom,
+      cameraTracking: config.cameraTracking,
+      musicVolume: config.musicVolume,
+      bgmUrl,
+      durationSec: config.durationSec,
+      orientation: config.orientation,
+    }),
+    [config, bgmUrl]
+  );
+
+  // Poll BGM status on mount
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/puzzle/bgm-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d?.available && d?.url) setBgmUrl(d.url);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Poll export status when rendering
+  useEffect(() => {
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/export/status');
+        if (!res.ok) return;
+        const data = (await res.json()) as ExportStatus;
+        setExportStatus(data);
+        if (data.status === 'rendering') {
+          timer = window.setTimeout(poll, 1200);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    };
+    void poll();
+    return () => {
+      if (timer) window.clearTimeout(timer);
+    };
+  }, []);
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadError(null);
+    try {
+      const dataUrl = await compressUploadedImage(file);
+      const label = file.name.replace(/\.[^/.]+$/, '').slice(0, 32) || 'Custom Photo';
+      updateConfig({ imageUrl: dataUrl, imageLabel: label });
+      playerRef.current?.seekTo(0);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Failed to load image');
+    }
+  };
+
+  const handleMusicUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBgmBusy(true);
+    setUploadError(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const r = new FileReader();
+        r.onerror = () => reject(new Error('Could not read audio file'));
+        r.onload = () => resolve(String(r.result || ''));
+        r.readAsDataURL(file);
+      });
+      const resp = await fetch('/api/puzzle/upload-bgm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataUrl }),
+      });
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json?.error || 'Audio upload failed');
+      if (json?.url) setBgmUrl(json.url);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Music upload failed');
+    } finally {
+      setBgmBusy(false);
+    }
+  };
+
+  const startExport = async () => {
+    setUploadError(null);
+    try {
+      const res = await fetch('/api/export/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          composition: 'rubik',
+          ...config,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || 'Could not start export');
+      setExportStatus(data);
+      const poll = async () => {
+        const stRes = await fetch('/api/export/status');
+        if (!stRes.ok) return;
+        const st = (await stRes.json()) as ExportStatus;
+        setExportStatus(st);
+        if (st.status === 'rendering') {
+          window.setTimeout(poll, 1200);
+        }
+      };
+      window.setTimeout(poll, 1000);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Export start failed');
+    }
+  };
+
+  const cancelExport = async () => {
+    try {
+      const res = await fetch('/api/export/cancel', { method: 'POST' });
+      if (res.ok) setExportStatus(await res.json());
+    } catch {
+      // ignore
+    }
+  };
+
+  const applyGrid = (cols: number, rows: number) => {
+    const durationSec = getAutoRubikDurationSec(cols, rows, config.solvePace, config.scrambleSeed);
+    updateConfig({ cols, rows, durationSec });
+    playerRef.current?.seekTo(0);
+  };
+
+  const applyPace = (solvePace: RubikSolvePace) => {
+    const durationSec = getAutoRubikDurationSec(config.cols, config.rows, solvePace, config.scrambleSeed);
+    updateConfig({ solvePace, durationSec });
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0b0c0e] text-zinc-100 flex flex-col">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        className="hidden"
+        onChange={handleImageUpload}
+      />
+      <input
+        ref={musicInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={handleMusicUpload}
+      />
+
+      {/* TOP HEADER */}
+      <header className="sticky top-0 z-40 h-14 px-4 lg:px-6 bg-[#0d0f13]/95 backdrop-blur border-b border-white/10 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[#d9924c] grid grid-cols-3 grid-rows-3 gap-[1.5px] p-[3px] shrink-0 shadow">
+            {['#C91D26', '#FFD300', '#0047AB', '#009B4D', '#F2F1EC', '#F76408', '#0047AB', '#C91D26', '#FFD300'].map(
+              (c, i) => (
+                <span key={i} className="rounded-[1px]" style={{ backgroundColor: c }} />
+              )
+            )}
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-bold tracking-tight text-white truncate">
+              Rubik&apos;s Mosaic Video Studio
+            </div>
+            <div className="text-[10.5px] text-zinc-400 font-mono truncate tabular-nums">
+              {totalCubes} Cubes · {totalStickers} Stickers · ~{activePace.targetCubeSec.toFixed(1)}s/cube · {formatClock(config.durationSec)}
+            </div>
+          </div>
+        </div>
+
+        <nav className="hidden sm:flex items-center gap-1 p-1 rounded-lg bg-[#14171d] border border-white/10">
+          <button
+            type="button"
+            onClick={() => setTab('studio')}
+            className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              tab === 'studio' ? 'bg-white text-zinc-950' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Video Studio
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('blueprint')}
+            className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              tab === 'blueprint' ? 'bg-white text-zinc-950' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Mosaic Blueprint
+          </button>
+        </nav>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center rounded-lg bg-[#14171d] border border-white/10 p-0.5">
+            <button
+              type="button"
+              title="Landscape 16:9"
+              onClick={() => updateConfig({ orientation: 'landscape' })}
+              className={`px-2 py-1 rounded-md flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
+                !isVertical ? 'bg-[#d9924c] text-zinc-950' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">16:9</span>
+            </button>
+            <button
+              type="button"
+              title="Shorts 9:16"
+              onClick={() => updateConfig({ orientation: 'vertical' })}
+              className={`px-2 py-1 rounded-md flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
+                isVertical ? 'bg-[#d9924c] text-zinc-950' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">9:16</span>
+            </button>
+          </div>
+
+          {exportStatus.status === 'rendering' ? (
+            <button
+              type="button"
+              onClick={cancelExport}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600/90 hover:bg-red-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              Cancel ({exportStatus.progress}%)
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={startExport}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#d9924c] hover:bg-[#e3a05d] text-zinc-950 text-xs font-bold cursor-pointer transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export MP4
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* EXPORT PROGRESS / READY BANNER */}
+      {(exportStatus.status === 'rendering' ||
+        exportStatus.status === 'ready' ||
+        exportStatus.status === 'error' ||
+        uploadError) && (
+        <div className="px-4 lg:px-6 py-2 bg-[#14171d] border-b border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-3 min-w-0">
+            {exportStatus.status === 'rendering' && (
+              <>
+                <div className="w-36 h-1.5 rounded-full bg-white/10 overflow-hidden shrink-0">
+                  <div
+                    className="h-full bg-[#d9924c] transition-all duration-300"
+                    style={{ width: `${Math.max(4, exportStatus.progress)}%` }}
+                  />
+                </div>
+                <span className="text-zinc-200 truncate">{exportStatus.stage}</span>
+              </>
+            )}
+            {exportStatus.status === 'ready' && (
+              <span className="text-emerald-400 font-medium">
+                MP4 ready ({formatBytes(exportStatus.fileSizeBytes)}) — {exportStatus.orientation === 'vertical' ? '9:16 Shorts' : '16:9 Landscape'}
+              </span>
+            )}
+            {(exportStatus.status === 'error' || uploadError) && (
+              <span className="text-red-400 font-medium truncate">
+                {uploadError || exportStatus.error}
+              </span>
+            )}
+          </div>
+          {exportStatus.status === 'ready' && (
+            <a
+              href="/api/export/download"
+              download
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download MP4
+            </a>
+          )}
+        </div>
+      )}
+
+      {/* MAIN STUDIO VIEW */}
+      {tab === 'studio' && (
+        <main className="flex-1 flex flex-col lg:flex-row min-h-0">
+          {/* LIVE PREVIEW CANVAS */}
+          <section className="flex-1 p-4 lg:p-6 flex flex-col items-center justify-center gap-4 min-w-0 bg-[radial-gradient(circle_at_50%_20%,rgba(217,146,76,0.08),transparent_55%)]">
+            <div
+              className={`w-full flex items-center justify-center ${
+                isVertical ? 'max-w-[390px]' : 'max-w-[960px]'
+              }`}
+            >
+              <div
+                className="w-full rounded-xl overflow-hidden border border-white/15 bg-[#120e0a] shadow-[0_24px_60px_rgba(0,0,0,0.65)]"
+                style={{ aspectRatio: isVertical ? '9 / 16' : '16 / 9' }}
+              >
+                <Player
+                  ref={playerRef}
+                  component={PLAYER_COMPONENT}
+                  inputProps={playerInputProps as unknown as Record<string, unknown>}
+                  durationInFrames={durationInFrames}
+                  compositionWidth={compWidth}
+                  compositionHeight={compHeight}
+                  fps={FPS}
+                  controls
+                  autoPlay={false}
+                  loop
+                  clickToPlay
+                  style={PLAYER_STYLE}
+                  acknowledgeRemotionLicense
+                />
+              </div>
+            </div>
+
+            <div className="w-full max-w-[960px] flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 px-1">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                  <Box className="w-3.5 h-3.5 text-[#d9924c]" />
+                  {config.cols}×{config.rows} ({totalCubes} × {config.cubeDim}×{config.cubeDim} = {totalStickers.toLocaleString()} Stickers)
+                </span>
+                <span>•</span>
+                <span>Straight 3D Solve</span>
+                <span>•</span>
+                <span>Marble Shadowbox</span>
+              </div>
+              <div className="font-mono text-zinc-400 tabular-nums">
+                Auto-Solve: ~{activePace.targetCubeSec.toFixed(1)}s/cube · Face-Last Order
+              </div>
+            </div>
+          </section>
+
+          {/* CONTROLS SIDEBAR */}
+          <aside className="w-full lg:w-[348px] shrink-0 bg-[#111318] border-t lg:border-t-0 lg:border-l border-white/10 p-4 lg:p-5 space-y-5 overflow-y-auto max-h-none lg:max-h-[calc(100vh-56px)]">
+            {/* ARTWORK PICKER */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                  <ImagePlus className="w-3.5 h-3.5 text-[#d9924c]" />
+                  Mosaic Photo
+                </span>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="text-[11px] font-semibold text-[#e3a05d] hover:text-[#f0b476] cursor-pointer"
+                >
+                  Upload Image
+                </button>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {RUBIK_SAMPLE_IMAGES.map((sample) => {
+                  const active = config.imageUrl === sample.src;
+                  return (
+                    <button
+                      key={sample.id}
+                      type="button"
+                      title={sample.label}
+                      onClick={() => {
+                        updateConfig({ imageUrl: sample.src, imageLabel: sample.label });
+                        playerRef.current?.seekTo(0);
+                      }}
+                      className={`relative aspect-square rounded-md overflow-hidden border transition-all cursor-pointer ${
+                        active
+                          ? 'border-[#d9924c] ring-2 ring-[#d9924c]/40'
+                          : 'border-white/10 hover:border-white/30'
+                      }`}
+                    >
+                      <img
+                        src={sample.src}
+                        alt={sample.label}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* CUBE COUNT / GRID */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-white flex items-center gap-1.5">
+                  <Grid3X3 className="w-3.5 h-3.5 text-[#d9924c]" />
+                  Rubik&apos;s Cube Grid
+                </span>
+                <span className="font-mono text-[#e3a05d] tabular-nums">
+                  {totalCubes} cubes
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {RUBIK_GRID_OPTIONS.map((g) => {
+                  const active = config.cols === g.cols && config.rows === g.rows;
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => applyGrid(g.cols, g.rows)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white text-zinc-950 border-white'
+                          : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                      }`}
+                    >
+                      {g.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                {([6, 3] as RubikCubeDim[]).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => updateConfig({ cubeDim: d })}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                      config.cubeDim === d
+                        ? 'bg-[#d9924c] text-zinc-950 border-[#d9924c]'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {d === 6 ? '6×6 Cube (Pro Detail)' : '3×3 Cube (Classic)'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* COLOR QUANTIZATION */}
+            <div className="space-y-3 pt-3 border-t border-white/10">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-white flex items-center gap-1.5">
+                  <Palette className="w-3.5 h-3.5 text-[#d9924c]" />
+                  Mosaic Color Engine
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['nearest', 'dither'] as RubikQuantizeMode[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => updateConfig({ quantizeMode: m })}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                      config.quantizeMode === m
+                        ? 'bg-[#d9924c] text-zinc-950 border-[#d9924c]'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {m === 'nearest' ? 'Pop-Art Crisp' : 'Photo Dither'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['blue', 'black'] as RubikDarkMapping[]).map((dm) => (
+                  <button
+                    key={dm}
+                    type="button"
+                    onClick={() => updateConfig({ darkMapping: dm })}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                      config.darkMapping === dm
+                        ? 'bg-white text-zinc-950 border-white'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {dm === 'blue' ? '6-Color (Blue Dark)' : '7-Color (Black Line)'}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <span className="text-zinc-300">Color Contrast</span>
+                  <span className="font-mono text-zinc-400 tabular-nums">
+                    {config.contrast.toFixed(2)}×
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.8}
+                  max={1.6}
+                  step={0.04}
+                  value={config.contrast}
+                  onChange={(e) => updateConfig({ contrast: Number(e.target.value) })}
+                  className="w-full accent-[#d9924c]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <span className="text-zinc-300">Portrait Crop Zoom</span>
+                  <span className="font-mono text-zinc-400 tabular-nums">
+                    {config.imageZoom.toFixed(2)}×
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1.0}
+                  max={1.55}
+                  step={0.05}
+                  value={config.imageZoom}
+                  onChange={(e) => updateConfig({ imageZoom: Number(e.target.value) })}
+                  className="w-full accent-[#d9924c]"
+                />
+              </div>
+            </div>
+
+            {/* ALGORITHMIC SOLVE PACE */}
+            <div className="space-y-2.5 pt-3 border-t border-white/10">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-white">Auto-Solve Pace</span>
+                <span className="font-mono text-zinc-400 tabular-nums">
+                  {formatClock(config.durationSec)} total
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {RUBIK_PACE_OPTIONS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyPace(p.id)}
+                    className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                      config.solvePace === p.id
+                        ? 'bg-white text-zinc-950 border-white'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {p.shortLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* THEME, LIGHTING & DEEP FRAME */}
+            <div className="space-y-3 pt-3 border-t border-white/10">
+              <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <Sun className="w-3.5 h-3.5 text-[#d9924c]" />
+                Table Theme &amp; Deep Frame
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['black-marble', 'warm-oak'] as RubikThemeId[]).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => updateConfig({ theme: t })}
+                    className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                      config.theme === t
+                        ? 'bg-white text-zinc-950 border-white'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {t === 'black-marble' ? 'Black Marble' : 'Warm Oak Wood'}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {RUBIK_LIGHTING_OPTIONS.map((l) => (
+                  <button
+                    key={l.id}
+                    type="button"
+                    onClick={() => updateConfig({ lighting: l.id as RubikLightingId })}
+                    className={`px-2 py-1.5 rounded-lg border text-[10.5px] font-semibold cursor-pointer ${
+                      config.lighting === l.id
+                        ? 'bg-[#d9924c] text-zinc-950 border-[#d9924c]'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {l.id === 'warm-studio' ? 'Warm' : l.id === 'golden-hour' ? 'Golden' : 'Daylight'}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <span className="text-zinc-300">Raised Frame Width</span>
+                  <span className="font-mono text-zinc-400 tabular-nums">{config.frameThickness}px</span>
+                </div>
+                <input
+                  type="range"
+                  min={18}
+                  max={36}
+                  step={1}
+                  value={config.frameThickness}
+                  onChange={(e) => updateConfig({ frameThickness: Number(e.target.value) })}
+                  className="w-full accent-[#d9924c]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <span className="text-zinc-300">Left Cube Gap</span>
+                  <span className="font-mono text-zinc-400 tabular-nums">{config.cubeGap}px</span>
+                </div>
+                <input
+                  type="range"
+                  min={2}
+                  max={12}
+                  step={1}
+                  value={config.cubeGap}
+                  onChange={(e) => updateConfig({ cubeGap: Number(e.target.value) })}
+                  className="w-full accent-[#d9924c]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
+                <label className="flex items-center gap-2 text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={config.showGridNumbers}
+                    onChange={(e) => updateConfig({ showGridNumbers: e.target.checked })}
+                    className="accent-[#d9924c]"
+                  />
+                  Slot Numbers
+                </label>
+                <label className="flex items-center gap-2 text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={config.showNotationHud}
+                    onChange={(e) => updateConfig({ showNotationHud: e.target.checked })}
+                    className="accent-[#d9924c]"
+                  />
+                  Move Notation
+                </label>
+                <label className="flex items-center gap-2 text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={config.cameraTracking}
+                    onChange={(e) => updateConfig({ cameraTracking: e.target.checked })}
+                    className="accent-[#d9924c]"
+                  />
+                  Camera Follow
+                </label>
+              </div>
+            </div>
+
+            {/* AUDIO & EXPORT QUALITY */}
+            <div className="space-y-3 pt-3 border-t border-white/10">
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="flex items-center gap-1.5 text-zinc-300">
+                    <Volume2 className="w-3.5 h-3.5 text-[#d9924c]" />
+                    Piano Music
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={bgmBusy}
+                      onClick={() => musicInputRef.current?.click()}
+                      className="text-[11px] font-medium text-[#e3a05d] hover:text-[#f0b476] cursor-pointer disabled:opacity-50"
+                    >
+                      {bgmBusy ? 'Uploading...' : 'Change MP3'}
+                    </button>
+                    <span className="font-mono text-zinc-400 tabular-nums">
+                      {Math.round(config.musicVolume * 100)}%
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.6}
+                  step={0.02}
+                  value={config.musicVolume}
+                  onChange={(e) => updateConfig({ musicVolume: Number(e.target.value) })}
+                  className="w-full accent-[#d9924c]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['1080p', '4k'] as RubikExportQuality[]).map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => updateConfig({ exportQuality: q })}
+                    className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                      config.exportQuality === q
+                        ? 'bg-white text-zinc-950 border-white'
+                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                    }`}
+                  >
+                    {q === '4k' ? '4K Ultra HD' : '1080p Full HD'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextSeed = makeRandomSeed();
+                    updateConfig({
+                      scrambleSeed: nextSeed,
+                      durationSec: getAutoRubikDurationSec(
+                        config.cols,
+                        config.rows,
+                        config.solvePace,
+                        nextSeed
+                      ),
+                    });
+                    playerRef.current?.seekTo(0);
+                  }}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white cursor-pointer"
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  New Scramble
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfig({ ...DEFAULT_RUBIK_CONFIG });
+                    playerRef.current?.seekTo(0);
+                  }}
+                  className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg border border-white/10 text-xs font-medium text-zinc-400 hover:text-white cursor-pointer"
+                  title="Reset Defaults"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </aside>
+        </main>
+      )}
+
+      {/* MOSAIC BLUEPRINT TAB */}
+      {tab === 'blueprint' && (
+        <main className="max-w-[1160px] w-full mx-auto px-6 py-8 space-y-6">
+          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-4">
+            <div>
+              <h1 className="text-2xl font-bold text-white">
+                {totalCubes}-Cube Rubik&apos;s Mosaic Blueprint
+              </h1>
+              <p className="text-sm text-zinc-400 mt-1">
+                Side-by-side comparison of your source photo and exact {config.cols * 3}×{config.rows * 3} sticker quantization.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#d9924c] hover:bg-[#e3a05d] text-zinc-950 font-semibold text-sm cursor-pointer"
+            >
+              <ImagePlus className="w-4 h-4" />
+              Upload Custom Photo
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
+            <section className="rounded-xl border border-white/10 bg-[#14171d] p-5 space-y-3">
+              <h2 className="text-sm font-semibold text-white">Source Artwork</h2>
+              <div className="flex items-center justify-center bg-[#0d1015] rounded-lg p-4 min-h-[340px]">
+                <img
+                  src={config.imageUrl}
+                  alt={config.imageLabel}
+                  className="max-w-full max-h-[520px] rounded-md object-contain"
+                />
+              </div>
+              <div className="text-xs text-zinc-400 flex justify-between">
+                <span>{config.imageLabel}</span>
+                <span>Zoom: {config.imageZoom.toFixed(2)}×</span>
+              </div>
+            </section>
+
+            <section className="rounded-xl border border-white/10 bg-[#14171d] p-5 space-y-3">
+              <h2 className="text-sm font-semibold text-white">
+                Solved {config.cols}×{config.rows} Mosaic ({totalCubes} Cubes)
+              </h2>
+              <div className="flex items-center justify-center bg-[#0d1015] rounded-lg p-4 min-h-[340px]">
+                <MosaicBlueprintPreview
+                  imageUrl={config.imageUrl}
+                  cols={config.cols}
+                  rows={config.rows}
+                  cubeDim={config.cubeDim}
+                  quantizeMode={config.quantizeMode}
+                  darkMapping={config.darkMapping}
+                  contrast={config.contrast}
+                  imageZoom={config.imageZoom}
+                  onCounts={setBlueprintCounts}
+                />
+              </div>
+              {blueprintCounts && (
+                <div className="flex flex-wrap gap-2 pt-2">
+                  {(Object.keys(RUBIK_COLORS) as RubikColorKey[])
+                    .filter((k) => blueprintCounts[k] > 0)
+                    .map((k) => (
+                      <div
+                        key={k}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0d1015] border border-white/10 text-[11px] font-mono text-zinc-200"
+                      >
+                        <span
+                          className="w-3 h-3 rounded-[2px] border border-white/20"
+                          style={{ backgroundColor: RUBIK_COLORS[k].hex }}
+                        />
+                        {RUBIK_COLORS[k].label}: {blueprintCounts[k]}
+                      </div>
+                    ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </main>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "Puzzle Video Studio",
+  "description": "Photorealistic jigsaw puzzle video studio with scattered die-cut image pieces, a numbered empty wooden frame, natural studio lighting, and MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
