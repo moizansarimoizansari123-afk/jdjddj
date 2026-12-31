@@ -2,7 +2,29 @@ import crypto from 'crypto';
 import type { RubikMosaicConfig } from '../data/rubikMosaicTypes.ts';
 
 const WORKFLOW_FILE = 'render-rubik.yml';
-const STATUS_CACHE_MS = 10_000;
+const STATUS_CACHE_MS = 12_000;
+const REPO_CACHE_MS = 120_000;
+const LOG_CACHE_MS = 18_000;
+const QUEUED_STALL_WARN_SEC = 120;
+
+export interface CloudShardProgress {
+  jobId: number;
+  name: string;
+  partIndex: number | null;
+  status: string;
+  conclusion: string | null;
+  currentStep: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  elapsedSec: number;
+  queuedSec: number;
+  framesDone: number;
+  framesTotal: number;
+  framesRemaining: number;
+  fps: number;
+  etaSec: number;
+  errorMessage: string | null;
+}
 
 export interface CloudExportRun {
   id: number;
@@ -12,11 +34,24 @@ export interface CloudExportRun {
   conclusion: string | null;
   createdAt: string;
   updatedAt: string;
+  elapsedSec: number;
+  queuedSec: number;
   htmlUrl: string;
   jobId: string | null;
   completedJobs: number;
+  inProgressJobs: number;
+  queuedJobs: number;
+  failedJobs: number;
   totalJobs: number;
   progressPct: number;
+  framesDone: number;
+  framesTotal: number;
+  framesRemaining: number;
+  combinedFps: number;
+  etaSec: number;
+  stage: string;
+  stallWarning: string | null;
+  shards: CloudShardProgress[];
   downloadUrl: string | null;
   fileSizeBytes: number;
 }
@@ -25,6 +60,7 @@ export interface CloudExportStatusResponse {
   configured: boolean;
   repo: string;
   branch: string;
+  isPrivate?: boolean;
   missing: string[];
   tokenValid?: boolean;
   message?: string;
@@ -39,7 +75,11 @@ function getEnvConfig(): {
   configured: boolean;
 } {
   const token = (process.env.GITHUB_RENDER_TOKEN || '').trim();
-  const repo = (process.env.GITHUB_REPO || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+  const repo = (process.env.GITHUB_REPO || '')
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
   const branch = (process.env.GITHUB_BRANCH || 'main').trim() || 'main';
   const missing: string[] = [];
   if (!token) missing.push('GITHUB_RENDER_TOKEN');
@@ -59,10 +99,16 @@ function extractJobIdFromTitle(title: string): string | null {
   return m ? m[1] : null;
 }
 
+function extractPartIndex(jobName: string): number | null {
+  const m = /render\s*\((\d+)\)/i.exec(jobName) || /shard\s*(\d+)/i.exec(jobName);
+  return m ? Number(m[1]) : null;
+}
+
 async function ghFetch(
   apiPath: string,
   token: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  timeoutMs = 20_000
 ): Promise<Response> {
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
@@ -74,14 +120,113 @@ async function ghFetch(
   return fetch(`https://api.github.com${apiPath}`, {
     ...init,
     headers,
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
 let statusCache: { at: number; data: CloudExportStatusResponse } | null = null;
+let repoMetaCache: { repo: string; at: number; isPrivate: boolean } | null = null;
+const jobLogCache = new Map<number, { at: number; parsed: ParsedProgress | null }>();
+
+interface ParsedProgress {
+  framesDone: number;
+  framesTotal: number;
+  fps: number;
+  etaSec: number;
+  stage?: string;
+  errorMessage?: string | null;
+}
 
 export function clearCloudStatusCache(): void {
   statusCache = null;
+}
+
+async function getRepoIsPrivate(owner: string, repoName: string, repoKey: string, token: string): Promise<boolean | undefined> {
+  if (repoMetaCache && repoMetaCache.repo === repoKey && Date.now() - repoMetaCache.at < REPO_CACHE_MS) {
+    return repoMetaCache.isPrivate;
+  }
+  try {
+    const res = await ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`, token);
+    if (res.ok) {
+      const json = (await res.json()) as { private?: boolean };
+      const isPrivate = Boolean(json.private);
+      repoMetaCache = { repo: repoKey, at: Date.now(), isPrivate };
+      return isPrivate;
+    }
+  } catch {
+    // non-fatal
+  }
+  return undefined;
+}
+
+function parseProgressFromLogText(text: string): ParsedProgress | null {
+  let latest: ParsedProgress | null = null;
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const idx = line.indexOf('__CLOUD_PROGRESS__');
+    if (idx !== -1) {
+      const jsonStr = line.slice(idx + '__CLOUD_PROGRESS__'.length).trim();
+      try {
+        const obj = JSON.parse(jsonStr) as Partial<ParsedProgress>;
+        if (typeof obj.framesTotal === 'number' && obj.framesTotal > 0) {
+          latest = {
+            framesDone: Math.max(0, Math.min(obj.framesTotal, Math.round(obj.framesDone ?? 0))),
+            framesTotal: Math.round(obj.framesTotal),
+            fps: typeof obj.fps === 'number' && Number.isFinite(obj.fps) ? obj.fps : 0,
+            etaSec: typeof obj.etaSec === 'number' && Number.isFinite(obj.etaSec) ? Math.max(0, Math.round(obj.etaSec)) : 0,
+            stage: typeof obj.stage === 'string' ? obj.stage : undefined,
+          };
+        }
+      } catch {
+        // ignore partial line
+      }
+      continue;
+    }
+    const failIdx = line.indexOf('[CloudRender] FAILED:');
+    if (failIdx !== -1) {
+      latest = {
+        framesDone: latest?.framesDone ?? 0,
+        framesTotal: latest?.framesTotal ?? 0,
+        fps: 0,
+        etaSec: 0,
+        errorMessage: line.slice(failIdx + '[CloudRender] FAILED:'.length).trim().slice(0, 220),
+      };
+    }
+  }
+  return latest;
+}
+
+async function fetchJobProgress(
+  owner: string,
+  repoName: string,
+  jobId: number,
+  token: string,
+  allowCache = true
+): Promise<ParsedProgress | null> {
+  const cached = jobLogCache.get(jobId);
+  if (allowCache && cached && Date.now() - cached.at < LOG_CACHE_MS) {
+    return cached.parsed;
+  }
+  try {
+    const res = await ghFetch(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/jobs/${jobId}/logs`,
+      token,
+      {},
+      12_000
+    );
+    if (!res.ok) {
+      jobLogCache.set(jobId, { at: Date.now(), parsed: cached?.parsed ?? null });
+      return cached?.parsed ?? null;
+    }
+    const text = await res.text();
+    // Parse only the tail (last 120 KB) so large logs stay fast
+    const tail = text.length > 120_000 ? text.slice(-120_000) : text;
+    const parsed = parseProgressFromLogText(tail);
+    jobLogCache.set(jobId, { at: Date.now(), parsed });
+    return parsed;
+  } catch {
+    return cached?.parsed ?? null;
+  }
 }
 
 export async function getCloudExportStatus(force = false): Promise<CloudExportStatusResponse> {
@@ -102,16 +247,20 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
   }
 
   const [owner, repoName] = env.repo.split('/');
-  const runsRes = await ghFetch(
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${WORKFLOW_FILE}/runs?per_page=8`,
-    env.token
-  );
+  const [runsRes, isPrivate] = await Promise.all([
+    ghFetch(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${WORKFLOW_FILE}/runs?per_page=8`,
+      env.token
+    ),
+    getRepoIsPrivate(owner, repoName, env.repo, env.token),
+  ]);
 
   if (runsRes.status === 401 || runsRes.status === 403) {
     const data: CloudExportStatusResponse = {
       configured: true,
       repo: env.repo,
       branch: env.branch,
+      isPrivate,
       missing: [],
       tokenValid: false,
       message: 'GitHub token was rejected. Check that Actions & Contents have Read/Write permission.',
@@ -126,6 +275,7 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
       configured: true,
       repo: env.repo,
       branch: env.branch,
+      isPrivate,
       missing: [],
       tokenValid: true,
       message: 'Workflow file not pushed to GitHub yet. Click GitHub sync to push the new files.',
@@ -175,13 +325,21 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
     // non-fatal
   }
 
-  // Enrich up to 6 recent runs with job counts
-  const rawRuns = (runsJson.workflow_runs || []).slice(0, 6);
+  const nowMs = Date.now();
+  const rawRuns = (runsJson.workflow_runs || []).slice(0, 5);
   const runs: CloudExportRun[] = await Promise.all(
     rawRuns.map(async (r) => {
-      let completedJobs = 0;
+      const jobId = extractJobIdFromTitle(r.display_title || '');
+      const createdMs = Date.parse(r.created_at) || nowMs;
+      const updatedMs = Date.parse(r.updated_at) || nowMs;
+      const runElapsedSec =
+        r.status === 'completed'
+          ? Math.max(0, Math.round((updatedMs - createdMs) / 1000))
+          : Math.max(0, Math.round((nowMs - createdMs) / 1000));
+
+      let shards: CloudShardProgress[] = [];
       let totalJobs = 0;
-      let jobId = extractJobIdFromTitle(r.display_title || '');
+
       try {
         const jRes = await ghFetch(
           `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${r.id}/jobs?per_page=30`,
@@ -190,24 +348,152 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
         if (jRes.ok) {
           const jJson = (await jRes.json()) as {
             total_count?: number;
-            jobs?: Array<{ status: string; name: string }>;
+            jobs?: Array<{
+              id: number;
+              name: string;
+              status: string;
+              conclusion: string | null;
+              started_at: string | null;
+              completed_at: string | null;
+              created_at: string;
+              steps?: Array<{ name: string; status: string; conclusion: string | null }>;
+            }>;
           };
-          const jobs = jJson.jobs || [];
-          totalJobs = jJson.total_count || jobs.length;
-          completedJobs = jobs.filter((j) => j.status === 'completed').length;
+          const rawJobs = jJson.jobs || [];
+          totalJobs = jJson.total_count || rawJobs.length;
+
+          shards = await Promise.all(
+            rawJobs.map(async (j): Promise<CloudShardProgress> => {
+              const steps = j.steps || [];
+              const activeStep = steps.find((s) => s.status === 'in_progress');
+              const failedStep = steps.find((s) => s.conclusion === 'failure' || s.conclusion === 'timed_out');
+              const lastDoneStep = [...steps].reverse().find((s) => s.status === 'completed');
+              const currentStep =
+                j.status === 'queued'
+                  ? 'Waiting for GitHub runner...'
+                  : j.status === 'completed'
+                    ? j.conclusion === 'success'
+                      ? 'Completed'
+                      : failedStep
+                        ? `Failed: ${failedStep.name}`
+                        : j.conclusion || 'Completed'
+                    : activeStep?.name || lastDoneStep?.name || 'Starting runner...';
+
+              const jStartMs = j.started_at ? Date.parse(j.started_at) : null;
+              const jDoneMs = j.completed_at ? Date.parse(j.completed_at) : null;
+              const jCreatedMs = j.created_at ? Date.parse(j.created_at) : createdMs;
+              const elapsedSec = jStartMs
+                ? Math.max(0, Math.round(((jDoneMs ?? nowMs) - jStartMs) / 1000))
+                : 0;
+              const queuedSec =
+                j.status === 'queued' ? Math.max(0, Math.round((nowMs - jCreatedMs) / 1000)) : 0;
+
+              let framesDone = 0;
+              let framesTotal = 0;
+              let fps = 0;
+              let etaSec = 0;
+              let errorMessage: string | null = null;
+              const partIndex = extractPartIndex(j.name);
+
+              // Only inspect logs for active/failed render jobs to stay lightweight & fast
+              const shouldFetchLog =
+                partIndex !== null &&
+                ((j.status === 'in_progress' && activeStep?.name?.toLowerCase().includes('render shard')) ||
+                  (j.status === 'completed' && (j.conclusion === 'failure' || j.conclusion === 'timed_out')));
+
+              if (shouldFetchLog) {
+                const p = await fetchJobProgress(owner, repoName, j.id, env.token, !force);
+                if (p) {
+                  framesDone = p.framesDone;
+                  framesTotal = p.framesTotal;
+                  fps = p.fps;
+                  etaSec = p.etaSec;
+                  errorMessage = p.errorMessage ?? null;
+                }
+              }
+
+              return {
+                jobId: j.id,
+                name: j.name,
+                partIndex,
+                status: j.status,
+                conclusion: j.conclusion,
+                currentStep,
+                startedAt: j.started_at,
+                completedAt: j.completed_at,
+                elapsedSec,
+                queuedSec,
+                framesDone,
+                framesTotal,
+                framesRemaining: Math.max(0, framesTotal - framesDone),
+                fps,
+                etaSec,
+                errorMessage,
+              };
+            })
+          );
         }
       } catch {
         // non-fatal
       }
 
-      const progressPct =
-        r.status === 'completed'
-          ? 100
-          : totalJobs > 0
-            ? Math.min(96, Math.max(5, Math.round((completedJobs / totalJobs) * 100)))
-            : r.status === 'in_progress'
-              ? 8
-              : 2;
+      const completedJobs = shards.filter((s) => s.status === 'completed').length;
+      const inProgressJobs = shards.filter((s) => s.status === 'in_progress').length;
+      const queuedJobs = shards.filter((s) => s.status === 'queued').length;
+      const failedJobs = shards.filter(
+        (s) => s.status === 'completed' && s.conclusion !== null && s.conclusion !== 'success' && s.conclusion !== 'skipped'
+      ).length;
+
+      const renderShards = shards.filter((s) => s.partIndex !== null);
+      const framesTotal = renderShards.reduce((sum, s) => sum + s.framesTotal, 0);
+      const framesDone = renderShards.reduce((sum, s) => sum + s.framesDone, 0);
+      const combinedFps = Number(renderShards.reduce((sum, s) => sum + (s.status === 'in_progress' ? s.fps : 0), 0).toFixed(2));
+      const maxShardEta = renderShards.reduce((mx, s) => Math.max(mx, s.status === 'in_progress' ? s.etaSec : 0), 0);
+      const maxQueuedSec = shards.reduce((mx, s) => Math.max(mx, s.queuedSec), 0);
+
+      let stage = 'Queued on GitHub...';
+      if (r.status === 'completed') {
+        stage = r.conclusion === 'success' ? 'MP4 ready to download!' : `Stopped (${r.conclusion || 'failed'})`;
+      } else if (inProgressJobs > 0) {
+        if (framesTotal > 0) {
+          stage = `Rendering ${framesDone}/${framesTotal} frames across ${inProgressJobs} runner${inProgressJobs === 1 ? '' : 's'}...`;
+        } else {
+          const sample = shards.find((s) => s.status === 'in_progress');
+          stage = sample ? `${sample.name}: ${sample.currentStep}` : `Running ${inProgressJobs} job(s)...`;
+        }
+      } else if (queuedJobs > 0) {
+        stage = `Waiting for ${queuedJobs} free GitHub runner${queuedJobs === 1 ? '' : 's'} (${Math.floor(maxQueuedSec / 60)}m ${maxQueuedSec % 60}s)...`;
+      }
+
+      let stallWarning: string | null = null;
+      if (r.status !== 'completed' && queuedJobs > 0 && maxQueuedSec >= QUEUED_STALL_WARN_SEC) {
+        const mins = Math.max(1, Math.round(maxQueuedSec / 60));
+        if (isPrivate === true && inProgressJobs > 0) {
+          stallWarning = `Your repo (${env.repo}) is PRIVATE — GitHub caps private repos at ${inProgressJobs} parallel 2-vCPU jobs (so ${queuedJobs} shard(s) are waiting for ${mins}m). Make it PUBLIC in GitHub Settings to run all 10 faster 4-vCPU shards FREE with no minute limits!`;
+        } else if (isPrivate === true) {
+          stallWarning = `Your repo (${env.repo}) is PRIVATE! GitHub limits private repos (and may block runners without billing), causing ${queuedJobs} jobs to stay QUEUED (${mins}m). Switch visibility to Public in GitHub Settings to unlock free unlimited 4-vCPU runners.`;
+        } else if (queuedJobs >= 6) {
+          stallWarning = `${queuedJobs} jobs have been waiting for a free GitHub runner for ${mins} min. Try cancelling and using 4× Parallel, or wait a bit.`;
+        } else {
+          stallWarning = `Waiting for GitHub runners for ${mins} min. Check GitHub Actions tab for account limits or queue delays.`;
+        }
+      }
+
+      let progressPct = 2;
+      if (r.status === 'completed') {
+        progressPct = 100;
+      } else if (framesTotal > 0 && renderShards.length > 0) {
+        const doneRenderCount = renderShards.filter((s) => s.status === 'completed').length;
+        const avgFramePct =
+          renderShards.reduce((sum, s) => {
+            if (s.status === 'completed') return sum + 1;
+            if (s.framesTotal > 0) return sum + s.framesDone / s.framesTotal;
+            return sum;
+          }, 0) / Math.max(1, renderShards.length);
+        progressPct = Math.min(95, Math.max(5, Math.round(8 + avgFramePct * 84 + (doneRenderCount === renderShards.length ? 3 : 0))));
+      } else if (totalJobs > 0) {
+        progressPct = Math.min(96, Math.max(4, Math.round((completedJobs / totalJobs) * 100)));
+      }
 
       const rel = jobId ? releaseByTag.get(`cloud-render-${jobId}`) : undefined;
       return {
@@ -218,24 +504,43 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
         conclusion: r.conclusion,
         createdAt: r.created_at,
         updatedAt: r.updated_at,
+        elapsedSec: runElapsedSec,
+        queuedSec: maxQueuedSec,
         htmlUrl: r.html_url,
         jobId,
         completedJobs,
+        inProgressJobs,
+        queuedJobs,
+        failedJobs,
         totalJobs,
         progressPct,
+        framesDone,
+        framesTotal,
+        framesRemaining: Math.max(0, framesTotal - framesDone),
+        combinedFps,
+        etaSec: maxShardEta,
+        stage,
+        stallWarning,
+        shards,
         downloadUrl: rel?.url ?? null,
         fileSizeBytes: rel?.size ?? 0,
       };
     })
   );
 
-  // If a release exists without matching jobId in title, try matching by createdAt order later (already safe)
+  let topMessage: string | undefined;
+  if (isPrivate === true) {
+    topMessage = `Notice: Repository "${env.repo}" is currently PRIVATE (capped at 5 slower 2-vCPU jobs & limited monthly minutes). Switch it to PUBLIC in GitHub Settings for unlimited free 4-vCPU 10× parallel rendering!`;
+  }
+
   const data: CloudExportStatusResponse = {
     configured: true,
     repo: env.repo,
     branch: env.branch,
+    isPrivate,
     missing: [],
     tokenValid: true,
+    message: topMessage,
     runs,
   };
   statusCache = { at: Date.now(), data };
@@ -282,8 +587,15 @@ export async function startCloudExportJob(args: {
   }
 
   const [owner, repoName] = env.repo.split('/');
+  const isPrivate = await getRepoIsPrivate(owner, repoName, env.repo, env.token);
+  if (isPrivate === true) {
+    throw new Error(
+      `Your GitHub repo (${env.repo}) is PRIVATE. GitHub blocks free runners on private repos without billing (jobs stay QUEUED forever). Go to GitHub → Settings → Change visibility → Public, then try again.`
+    );
+  }
+
   const jobId = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const parts = Math.max(1, Math.min(10, Math.round(Number(args.parts) || 10)));
+  const parts = Math.max(1, Math.min(10, Math.round(Number(args.parts) || 4)));
   const title = `Rubik ${args.config.cols}x${args.config.rows} ${args.config.orientation === 'vertical' ? '9:16' : '16:9'} (${jobId})`;
 
   let imageRepoPath: string | undefined;
@@ -320,7 +632,6 @@ export async function startCloudExportJob(args: {
     imageRepoPath,
     config: {
       ...args.config,
-      // Don't bloat config.json with raw base64 data URLs when image is uploaded as a file
       imageUrl: imageRepoPath ? '' : args.config.imageUrl,
     },
   };

@@ -280,10 +280,12 @@ export const RubikMosaicStudio: React.FC = () => {
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
+  const [cloudParts, setCloudParts] = useState<number>(4);
   const [cloudStatus, setCloudStatus] = useState<{
     configured: boolean;
     repo: string;
     branch: string;
+    isPrivate?: boolean;
     missing: string[];
     tokenValid?: boolean;
     message?: string;
@@ -293,10 +295,38 @@ export const RubikMosaicStudio: React.FC = () => {
       status: string;
       conclusion: string | null;
       createdAt: string;
+      elapsedSec?: number;
+      queuedSec?: number;
       htmlUrl: string;
       completedJobs: number;
+      inProgressJobs?: number;
+      queuedJobs?: number;
+      failedJobs?: number;
       totalJobs: number;
       progressPct: number;
+      framesDone?: number;
+      framesTotal?: number;
+      framesRemaining?: number;
+      combinedFps?: number;
+      etaSec?: number;
+      stage?: string;
+      stallWarning?: string | null;
+      shards?: Array<{
+        jobId: number;
+        name: string;
+        partIndex: number | null;
+        status: string;
+        conclusion: string | null;
+        currentStep: string;
+        elapsedSec: number;
+        queuedSec: number;
+        framesDone: number;
+        framesTotal: number;
+        framesRemaining: number;
+        fps: number;
+        etaSec: number;
+        errorMessage: string | null;
+      }>;
       downloadUrl: string | null;
       fileSizeBytes: number;
     }>;
@@ -702,7 +732,7 @@ export const RubikMosaicStudio: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           bgmUrl,
-          parts: 10,
+          parts: cloudParts,
           ...config,
         }),
       });
@@ -884,16 +914,37 @@ export const RubikMosaicStudio: React.FC = () => {
       {cloudOpen && (
         <div className="px-4 lg:px-6 py-3 bg-[#101620] border-b border-sky-400/20 flex flex-col gap-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <Cloud className="w-4 h-4 text-sky-300 shrink-0" />
               <span className="font-semibold text-white">
                 GitHub Actions Fast Cloud Render
               </span>
-              <span className="text-[11px] text-zinc-400 hidden md:inline">
-                10 parallel free runners · keeps rendering even when your laptop is off
-              </span>
+              {cloudStatus?.configured && cloudStatus.isPrivate === true && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 font-mono text-[10px] font-bold uppercase">
+                  PRIVATE · 5-job cap
+                </span>
+              )}
+              {cloudStatus?.configured && cloudStatus.isPrivate === false && (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px] font-bold uppercase">
+                  Public · Free
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center rounded-md bg-white/5 border border-white/10 p-0.5 text-[11px] font-mono">
+                {[4, 10].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => setCloudParts(n)}
+                    className={`px-2 py-0.5 rounded cursor-pointer ${
+                      cloudParts === n ? 'bg-sky-500 text-zinc-950 font-bold' : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    {n}×
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={() => void refreshCloudStatus(true)}
@@ -909,7 +960,7 @@ export const RubikMosaicStudio: React.FC = () => {
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-zinc-950 font-bold cursor-pointer"
               >
                 <Cloud className="w-3.5 h-3.5" />
-                {cloudBusy ? 'Starting...' : 'Start Cloud Render (10×)'}
+                {cloudBusy ? 'Starting...' : `Start Cloud Render (${cloudParts}×)`}
               </button>
               <button
                 type="button"
@@ -926,73 +977,159 @@ export const RubikMosaicStudio: React.FC = () => {
             <div className="text-emerald-300 text-[11.5px] font-medium">{cloudNotice}</div>
           )}
           {(cloudError || cloudStatus?.message) && (
-            <div className="text-amber-300 text-[11.5px] break-words">
+            <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-amber-200 text-[11.5px] break-words">
               {cloudError || cloudStatus?.message}
             </div>
           )}
 
           {cloudStatus?.configured && cloudStatus.runs.length > 0 && (
-            <div className="flex flex-col gap-1.5 pt-1 border-t border-white/10">
+            <div className="flex flex-col gap-2 pt-1 border-t border-white/10">
               {cloudStatus.runs.map((run) => {
                 const isRunning = run.status === 'queued' || run.status === 'in_progress';
                 const isDoneOk = run.status === 'completed' && run.conclusion === 'success';
                 return (
                   <div
                     key={run.id}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white/5"
+                    className="flex flex-col gap-2 px-3 py-2.5 rounded-lg bg-white/5 border border-white/10"
                   >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <span
-                        className={`text-[10.5px] font-mono font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
-                          isDoneOk
-                            ? 'bg-emerald-500/20 text-emerald-300'
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <span
+                          className={`text-[10.5px] font-mono font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                            isDoneOk
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : isRunning
+                                ? 'bg-sky-500/20 text-sky-300'
+                                : 'bg-red-500/20 text-red-300'
+                          }`}
+                        >
+                          {isDoneOk
+                            ? 'ready'
                             : isRunning
-                              ? 'bg-sky-500/20 text-sky-300'
-                              : 'bg-red-500/20 text-red-300'
+                              ? (run.inProgressJobs ?? 0) > 0
+                                ? 'rendering'
+                                : 'queued'
+                              : run.conclusion || run.status}
+                        </span>
+                        <span className="text-zinc-100 truncate font-semibold">{run.displayTitle}</span>
+                        <span className="font-mono text-sky-300 font-bold tabular-nums shrink-0">
+                          {run.progressPct}%
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isRunning && (
+                          <button
+                            type="button"
+                            onClick={() => void cancelCloudRun(run.id)}
+                            className="px-2 py-1 rounded bg-red-600/80 hover:bg-red-500 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                        {isSafeHttpsUrl(run.htmlUrl) && (
+                          <a
+                            href={run.htmlUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px]"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            GitHub
+                          </a>
+                        )}
+                        {isDoneOk && isSafeHttpsUrl(run.downloadUrl) && (
+                          <a
+                            href={run.downloadUrl!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-[11px]"
+                          >
+                            <Download className="w-3 h-3" />
+                            Download MP4{run.fileSizeBytes > 0 ? ` (${formatBytes(run.fileSizeBytes)})` : ''}
+                          </a>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Progress bar + summary counters (frames, fps, eta, elapsed, jobs) */}
+                    <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          isDoneOk ? 'bg-emerald-400' : isRunning ? 'bg-sky-400' : 'bg-red-400'
                         }`}
-                      >
-                        {isDoneOk ? 'ready' : isRunning ? run.status.replace('_', ' ') : run.conclusion || run.status}
+                        style={{ width: `${Math.max(4, run.progressPct)}%` }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] font-mono text-zinc-300 tabular-nums">
+                      {run.stage && <span className="text-zinc-200 font-sans">{run.stage}</span>}
+                      <span>
+                        Jobs: <strong>{run.completedJobs}/{run.totalJobs}</strong>
+                        {Boolean(run.inProgressJobs) ? ` (${run.inProgressJobs} active)` : ''}
+                        {Boolean(run.queuedJobs) ? ` (${run.queuedJobs} queued)` : ''}
+                        {Boolean(run.failedJobs) ? ` (${run.failedJobs} failed)` : ''}
                       </span>
-                      <span className="text-zinc-100 truncate font-medium">{run.displayTitle}</span>
-                      {run.totalJobs > 0 && (
-                        <span className="text-[11px] font-mono text-zinc-400 shrink-0 tabular-nums">
-                          {run.completedJobs}/{run.totalJobs} jobs ({run.progressPct}%)
+                      {Boolean(run.framesTotal && run.framesTotal > 0) && (
+                        <span>
+                          Frames: <strong>{run.framesDone ?? 0}/{run.framesTotal}</strong> ({run.framesRemaining ?? 0} left)
                         </span>
                       )}
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {isRunning && (
-                        <button
-                          type="button"
-                          onClick={() => void cancelCloudRun(run.id)}
-                          className="px-2 py-1 rounded bg-red-600/80 hover:bg-red-500 text-white text-[11px] font-semibold cursor-pointer"
-                        >
-                          Cancel
-                        </button>
+                      {Boolean(run.combinedFps && run.combinedFps > 0) && (
+                        <span>{run.combinedFps?.toFixed(2)} fps total</span>
                       )}
-                      {isSafeHttpsUrl(run.htmlUrl) && (
-                        <a
-                          href={run.htmlUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px]"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          GitHub
-                        </a>
+                      {Boolean(run.etaSec && run.etaSec > 0) && (
+                        <span>ETA {formatClock(run.etaSec ?? 0)}</span>
                       )}
-                      {isDoneOk && isSafeHttpsUrl(run.downloadUrl) && (
-                        <a
-                          href={run.downloadUrl!}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-[11px]"
-                        >
-                          <Download className="w-3 h-3" />
-                          Download MP4{run.fileSizeBytes > 0 ? ` (${formatBytes(run.fileSizeBytes)})` : ''}
-                        </a>
+                      {Boolean(run.elapsedSec && run.elapsedSec > 0) && (
+                        <span>Elapsed {formatClock(run.elapsedSec ?? 0)}</span>
                       )}
                     </div>
+
+                    {run.stallWarning && (
+                      <div className="px-2.5 py-1.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[11px] leading-relaxed">
+                        {run.stallWarning}
+                      </div>
+                    )}
+
+                    {/* Per-shard live status grid */}
+                    {run.shards && run.shards.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 pt-1">
+                        {run.shards.map((sh) => {
+                          const shOk = sh.status === 'completed' && sh.conclusion === 'success';
+                          const shFail =
+                            sh.status === 'completed' &&
+                            sh.conclusion !== null &&
+                            sh.conclusion !== 'success' &&
+                            sh.conclusion !== 'skipped';
+                          const shActive = sh.status === 'in_progress';
+                          return (
+                            <div
+                              key={sh.jobId}
+                              className={`px-2 py-1.5 rounded border text-[10.5px] font-mono flex flex-col gap-0.5 ${
+                                shOk
+                                  ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-200'
+                                  : shFail
+                                    ? 'bg-red-500/10 border-red-400/30 text-red-200'
+                                    : shActive
+                                      ? 'bg-sky-500/10 border-sky-400/30 text-sky-100'
+                                      : 'bg-white/[0.03] border-white/10 text-zinc-400'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="font-bold truncate">{sh.name}</span>
+                                <span className="shrink-0 uppercase text-[9.5px]">
+                                  {shOk ? 'done' : shFail ? sh.conclusion : shActive ? 'running' : 'queued'}
+                                </span>
+                              </div>
+                              <div className="truncate font-sans text-[10px] opacity-90">
+                                {sh.framesTotal > 0
+                                  ? `${sh.framesDone}/${sh.framesTotal}f (${sh.framesRemaining} left)${sh.fps > 0 ? ` · ${sh.fps.toFixed(1)}fps` : ''}`
+                                  : sh.errorMessage || sh.currentStep}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1002,7 +1139,8 @@ export const RubikMosaicStudio: React.FC = () => {
           {cloudStatus?.configured && cloudStatus.runs.length === 0 && !cloudStatus.message && (
             <div className="text-[11px] text-zinc-400">
               Connected to <strong className="text-zinc-200">{cloudStatus.repo}</strong> ({cloudStatus.branch}).
-              Click <strong className="text-sky-300">Start Cloud Render (10×)</strong> to render your current photo &amp; settings in the cloud.
+              Choose <strong>4×</strong> or <strong>10×</strong> runners and click{' '}
+              <strong className="text-sky-300">Start Cloud Render</strong>.
               (Note: Public repo jobs are publicly visible — avoid private personal photos.)
             </div>
           )}

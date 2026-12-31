@@ -190,6 +190,12 @@ async function runSubChunk(opts: {
   inputProps: Record<string, unknown>;
   startFrame: number;
   endFrame: number;
+  shardStart: number;
+  shardTotal: number;
+  shardCompletedBefore: number;
+  shardStartedAtMs: number;
+  partIndex: number;
+  totalParts: number;
   scale: number;
   crf: number;
   outputLocation: string;
@@ -208,6 +214,10 @@ async function runSubChunk(opts: {
     },
     logLevel: 'error',
   });
+
+  const subFrames = opts.endFrame - opts.startFrame + 1;
+  let lastProgressAt = Date.now();
+  let lastLoggedAt = 0;
 
   try {
     const composition = await selectComposition({
@@ -246,14 +256,35 @@ async function runSubChunk(opts: {
       offthreadVideoCacheSizeInBytes: 64 * 1024 * 1024,
       timeoutInMilliseconds: DELAY_RENDER_TIMEOUT_MS,
       onProgress: ({ renderedFrames, encodedFrames }) => {
-        if (renderedFrames % 30 === 0 || encodedFrames === opts.endFrame - opts.startFrame + 1) {
+        const now = Date.now();
+        lastProgressAt = now;
+        const doneInSub = Math.min(subFrames, typeof renderedFrames === 'number' ? renderedFrames : 0);
+        const shardDone = Math.min(opts.shardTotal, opts.shardCompletedBefore + doneInSub);
+        const elapsedSec = Math.max(0.5, (now - opts.shardStartedAtMs) / 1000);
+        const fps = Number((shardDone / elapsedSec).toFixed(2));
+        const rem = Math.max(0, opts.shardTotal - shardDone);
+        const etaSec = fps > 0.01 ? Math.round(rem / fps) : 0;
+
+        if (now - lastLoggedAt >= 12_000 || encodedFrames === subFrames || doneInSub === subFrames) {
+          lastLoggedAt = now;
           console.log(
-            `[CloudRender] frames ${opts.startFrame}-${opts.endFrame}: rendered=${renderedFrames} encoded=${encodedFrames}`
+            `__CLOUD_PROGRESS__${JSON.stringify({
+              part: opts.partIndex,
+              totalParts: opts.totalParts,
+              framesDone: shardDone,
+              framesTotal: opts.shardTotal,
+              fps,
+              etaSec,
+            })}`
+          );
+          console.log(
+            `[CloudRender] Shard ${opts.partIndex + 1}/${opts.totalParts} | Frames ${shardDone}/${opts.shardTotal} (${rem} left) | ${fps.toFixed(2)} fps | ETA ${etaSec}s`
           );
         }
       },
     });
   } finally {
+    void lastProgressAt;
     await browser.close({ silent: true }).catch(() => {});
   }
 }
@@ -344,8 +375,20 @@ async function main(): Promise<void> {
       throw new Error(`Shard index ${index} out of range for ${totalParts} parts`);
     }
     const [shardStart, shardEnd] = range;
+    const shardTotal = shardEnd - shardStart + 1;
+    const shardStartedAtMs = Date.now();
     console.log(
-      `[CloudRender] Shard ${index + 1}/${totalParts}: frames ${shardStart}-${shardEnd} (${shardEnd - shardStart + 1}f) ${meta.width}x${meta.height}`
+      `[CloudRender] Shard ${index + 1}/${totalParts}: frames ${shardStart}-${shardEnd} (${shardTotal}f) ${meta.width}x${meta.height}`
+    );
+    console.log(
+      `__CLOUD_PROGRESS__${JSON.stringify({
+        part: index,
+        totalParts,
+        framesDone: 0,
+        framesTotal: shardTotal,
+        fps: 0,
+        etaSec: 0,
+      })}`
     );
 
     const bgmRel = resolveBgmRelPath(job.bgmUrl);
@@ -368,22 +411,35 @@ async function main(): Promise<void> {
     const subChunks: string[] = [];
     let cursor = shardStart;
     let subIdx = 0;
+    let shardCompletedBefore = 0;
     while (cursor <= shardEnd) {
       const subEnd = Math.min(shardEnd, cursor + SUB_CHUNK_FRAMES - 1);
+      const subFrames = subEnd - cursor + 1;
       const subOut = path.join(tmpDir, `sub_${String(subIdx).padStart(3, '0')}.mp4`);
-      console.log(`[CloudRender] Sub-chunk ${subIdx + 1}: frames ${cursor}-${subEnd}`);
+      console.log(`[CloudRender] Sub-chunk ${subIdx + 1}: frames ${cursor}-${subEnd} (${subFrames}f)`);
       let lastErr: unknown = null;
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
-          await runSubChunk({
-            serveUrl,
-            inputProps,
-            startFrame: cursor,
-            endFrame: subEnd,
-            scale: meta.scale,
-            crf,
-            outputLocation: subOut,
-          });
+          await Promise.race([
+            runSubChunk({
+              serveUrl,
+              inputProps,
+              startFrame: cursor,
+              endFrame: subEnd,
+              shardStart,
+              shardTotal,
+              shardCompletedBefore,
+              shardStartedAtMs,
+              partIndex: index,
+              totalParts,
+              scale: meta.scale,
+              crf,
+              outputLocation: subOut,
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`Sub-chunk timeout after 10 minutes (frames ${cursor}-${subEnd})`)), 10 * 60 * 1000)
+            ),
+          ]);
           lastErr = null;
           break;
         } catch (err) {
@@ -394,6 +450,7 @@ async function main(): Promise<void> {
       }
       if (lastErr) throw lastErr;
       subChunks.push(subOut);
+      shardCompletedBefore += subFrames;
       cursor = subEnd + 1;
       subIdx++;
     }
@@ -405,7 +462,18 @@ async function main(): Promise<void> {
       await concatMp4List(subChunks, outPath);
     }
     const probe = await probeMp4(outPath);
-    console.log(`[CloudRender] Shard ${index + 1}/${totalParts} DONE -> ${outPath} | ${probe.replace(/\n/g, ' | ')}`);
+    const totalSec = Math.max(0.5, (Date.now() - shardStartedAtMs) / 1000);
+    console.log(
+      `__CLOUD_PROGRESS__${JSON.stringify({
+        part: index,
+        totalParts,
+        framesDone: shardTotal,
+        framesTotal: shardTotal,
+        fps: Number((shardTotal / totalSec).toFixed(2)),
+        etaSec: 0,
+      })}`
+    );
+    console.log(`[CloudRender] Shard ${index + 1}/${totalParts} DONE in ${totalSec.toFixed(1)}s -> ${outPath} | ${probe.replace(/\n/g, ' | ')}`);
     return;
   }
 

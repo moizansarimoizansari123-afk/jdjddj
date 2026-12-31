@@ -20,6 +20,7 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       job_id: ${{ steps.meta.outputs.job_id }}
       title: ${{ steps.meta.outputs.title }}
@@ -55,7 +56,7 @@ jobs:
             const fps = 30;
             const sec = Math.max(4, Math.min(3600, Number(job.config.durationSec) || 120));
             const totalFrames = Math.max(fps * 3, Math.round(sec * fps));
-            const reqParts = Math.max(1, Math.min(10, Number(process.env.INPUT_PARTS) || 10));
+            const reqParts = Math.max(1, Math.min(10, Number(process.env.INPUT_PARTS) || 4));
             const effectiveParts = Math.max(1, Math.min(reqParts, Math.ceil(totalFrames / 60)));
             const matrix = Array.from({ length: effectiveParts }, (_, i) => i);
             const title = (job.title || ('Rubik ' + job.config.cols + 'x' + job.config.rows)).replace(/[\\r\\n]+/g, ' ').slice(0, 80);
@@ -70,7 +71,7 @@ jobs:
   render:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -88,18 +89,22 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Install FFmpeg & Chromium dependencies
+        timeout-minutes: 10
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || \
           sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
 
       - name: Install project dependencies
+        timeout-minutes: 10
         run: bun install --frozen-lockfile || bun install
 
       - name: Ensure headless Chromium for Remotion
+        timeout-minutes: 10
         run: npx remotion browser ensure
 
       - name: Render shard ${{ matrix.part }}
+        timeout-minutes: 90
         env:
           CONFIG_PATH: ${{ needs.prepare.outputs.config_path }}
           PART_INDEX: ${{ matrix.part }}
@@ -124,7 +129,7 @@ jobs:
   stitch:
     needs: [prepare, render]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
