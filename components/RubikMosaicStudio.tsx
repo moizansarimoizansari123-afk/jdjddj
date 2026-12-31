@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Player, type PlayerRef } from '@remotion/player';
 import {
   Box,
+  Cloud,
   Download,
+  ExternalLink,
   Grid3X3,
   ImagePlus,
   Monitor,
   Palette,
+  RefreshCw,
   RotateCcw,
   Shuffle,
   Smartphone,
@@ -273,6 +276,31 @@ export const RubikMosaicStudio: React.FC = () => {
     totalChunks: 0,
   });
   const [blueprintCounts, setBlueprintCounts] = useState<Record<RubikColorKey, number> | null>(null);
+  const [cloudOpen, setCloudOpen] = useState(false);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudNotice, setCloudNotice] = useState<string | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<{
+    configured: boolean;
+    repo: string;
+    branch: string;
+    missing: string[];
+    tokenValid?: boolean;
+    message?: string;
+    runs: Array<{
+      id: number;
+      displayTitle: string;
+      status: string;
+      conclusion: string | null;
+      createdAt: string;
+      htmlUrl: string;
+      completedJobs: number;
+      totalJobs: number;
+      progressPct: number;
+      downloadUrl: string | null;
+      fileSizeBytes: number;
+    }>;
+  } | null>(null);
 
   const playerRef = useRef<PlayerRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -634,6 +662,90 @@ export const RubikMosaicStudio: React.FC = () => {
     }
   };
 
+  const refreshCloudStatus = useCallback(
+    async (force = false) => {
+      try {
+        const res = await fetch(`/api/cloud-export/status${force ? '?force=1' : ''}`, {
+          cache: 'no-store',
+        });
+        const data = await parseJsonSafe<NonNullable<typeof cloudStatus>>(
+          res,
+          'Could not check GitHub Cloud Render status'
+        );
+        if (mountedRef.current) setCloudStatus(data);
+      } catch (err) {
+        if (mountedRef.current) {
+          setCloudError(err instanceof Error ? err.message : 'Could not check cloud status');
+        }
+      }
+    },
+    [parseJsonSafe]
+  );
+
+  useEffect(() => {
+    if (!cloudOpen) return;
+    void refreshCloudStatus(false);
+    const id = window.setInterval(() => {
+      void refreshCloudStatus(false);
+    }, 25_000);
+    return () => window.clearInterval(id);
+  }, [cloudOpen, refreshCloudStatus]);
+
+  const startCloudRender = async () => {
+    setCloudOpen(true);
+    setCloudError(null);
+    setCloudNotice(null);
+    setCloudBusy(true);
+    try {
+      const res = await fetch('/api/cloud-export/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bgmUrl,
+          parts: 10,
+          ...config,
+        }),
+      });
+      const data = await parseJsonSafe<{
+        jobId: string;
+        repo: string;
+        parts: number;
+        actionsUrl: string;
+      }>(res, 'Could not start GitHub cloud render');
+      setCloudNotice(
+        `Queued on GitHub (${data.parts} parallel runners). You can close your laptop now!`
+      );
+      window.setTimeout(() => {
+        if (mountedRef.current) void refreshCloudStatus(true);
+      }, 3500);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Could not start cloud render');
+      void refreshCloudStatus(true);
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const cancelCloudRun = async (runId: number) => {
+    setCloudError(null);
+    try {
+      const res = await fetch('/api/cloud-export/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId }),
+      });
+      await parseJsonSafe<{ ok: boolean }>(res, 'Could not cancel cloud run');
+      window.setTimeout(() => {
+        if (mountedRef.current) void refreshCloudStatus(true);
+      }, 1500);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Could not cancel cloud run');
+    }
+  };
+
+  const isSafeHttpsUrl = (url: string | null | undefined): boolean =>
+    Boolean(url && /^https:\/\//i.test(url));
+
   const applyGrid = (cols: number, rows: number) => {
     const durationSec = getAutoRubikDurationSec(cols, rows, config.solvePace, config.scrambleSeed);
     updateConfig({ cols, rows, durationSec });
@@ -729,6 +841,23 @@ export const RubikMosaicStudio: React.FC = () => {
             </button>
           </div>
 
+          <button
+            type="button"
+            onClick={() => {
+              setCloudOpen((prev) => !prev);
+              setCloudError(null);
+            }}
+            title="Fast parallel cloud render on GitHub Actions (keeps running even if laptop closes)"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+              cloudOpen
+                ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                : 'bg-[#14171d] border-white/15 hover:border-sky-400/50 text-zinc-200'
+            }`}
+          >
+            <Cloud className="w-3.5 h-3.5 text-sky-300" />
+            <span className="hidden sm:inline">Cloud Render</span>
+          </button>
+
           {exportStatus.status === 'rendering' ? (
             <button
               type="button"
@@ -750,6 +879,135 @@ export const RubikMosaicStudio: React.FC = () => {
           )}
         </div>
       </header>
+
+      {/* GITHUB CLOUD RENDER PANEL */}
+      {cloudOpen && (
+        <div className="px-4 lg:px-6 py-3 bg-[#101620] border-b border-sky-400/20 flex flex-col gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Cloud className="w-4 h-4 text-sky-300 shrink-0" />
+              <span className="font-semibold text-white">
+                GitHub Actions Fast Cloud Render
+              </span>
+              <span className="text-[11px] text-zinc-400 hidden md:inline">
+                10 parallel free runners · keeps rendering even when your laptop is off
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void refreshCloudStatus(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 text-zinc-200 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Refresh
+              </button>
+              <button
+                type="button"
+                disabled={cloudBusy}
+                onClick={() => void startCloudRender()}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-zinc-950 font-bold cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                {cloudBusy ? 'Starting...' : 'Start Cloud Render (10×)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCloudOpen(false)}
+                className="p-1 rounded-md text-zinc-400 hover:text-white cursor-pointer"
+                aria-label="Close cloud panel"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {cloudNotice && (
+            <div className="text-emerald-300 text-[11.5px] font-medium">{cloudNotice}</div>
+          )}
+          {(cloudError || cloudStatus?.message) && (
+            <div className="text-amber-300 text-[11.5px] break-words">
+              {cloudError || cloudStatus?.message}
+            </div>
+          )}
+
+          {cloudStatus?.configured && cloudStatus.runs.length > 0 && (
+            <div className="flex flex-col gap-1.5 pt-1 border-t border-white/10">
+              {cloudStatus.runs.map((run) => {
+                const isRunning = run.status === 'queued' || run.status === 'in_progress';
+                const isDoneOk = run.status === 'completed' && run.conclusion === 'success';
+                return (
+                  <div
+                    key={run.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white/5"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <span
+                        className={`text-[10.5px] font-mono font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                          isDoneOk
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : isRunning
+                              ? 'bg-sky-500/20 text-sky-300'
+                              : 'bg-red-500/20 text-red-300'
+                        }`}
+                      >
+                        {isDoneOk ? 'ready' : isRunning ? run.status.replace('_', ' ') : run.conclusion || run.status}
+                      </span>
+                      <span className="text-zinc-100 truncate font-medium">{run.displayTitle}</span>
+                      {run.totalJobs > 0 && (
+                        <span className="text-[11px] font-mono text-zinc-400 shrink-0 tabular-nums">
+                          {run.completedJobs}/{run.totalJobs} jobs ({run.progressPct}%)
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isRunning && (
+                        <button
+                          type="button"
+                          onClick={() => void cancelCloudRun(run.id)}
+                          className="px-2 py-1 rounded bg-red-600/80 hover:bg-red-500 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      {isSafeHttpsUrl(run.htmlUrl) && (
+                        <a
+                          href={run.htmlUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px]"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          GitHub
+                        </a>
+                      )}
+                      {isDoneOk && isSafeHttpsUrl(run.downloadUrl) && (
+                        <a
+                          href={run.downloadUrl!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-[11px]"
+                        >
+                          <Download className="w-3 h-3" />
+                          Download MP4{run.fileSizeBytes > 0 ? ` (${formatBytes(run.fileSizeBytes)})` : ''}
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {cloudStatus?.configured && cloudStatus.runs.length === 0 && !cloudStatus.message && (
+            <div className="text-[11px] text-zinc-400">
+              Connected to <strong className="text-zinc-200">{cloudStatus.repo}</strong> ({cloudStatus.branch}).
+              Click <strong className="text-sky-300">Start Cloud Render (10×)</strong> to render your current photo &amp; settings in the cloud.
+              (Note: Public repo jobs are publicly visible — avoid private personal photos.)
+            </div>
+          )}
+        </div>
+      )}
 
       {/* EXPORT PROGRESS / READY BANNER */}
       {(exportStatus.status === 'rendering' ||

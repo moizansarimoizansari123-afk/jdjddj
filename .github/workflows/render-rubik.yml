@@ -1,0 +1,183 @@
+name: Render Rubik Mosaic MP4
+run-name: "Rubik Cloud Render (${{ inputs.job_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Job folder ID inside cloud-jobs/ (created automatically by the studio)'
+        required: true
+        type: string
+      parts:
+        description: 'Parallel GitHub runner count (1-10)'
+        required: false
+        default: '10'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      job_id: ${{ steps.meta.outputs.job_id }}
+      title: ${{ steps.meta.outputs.title }}
+      effective_parts: ${{ steps.meta.outputs.effective_parts }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+      config_path: ${{ steps.meta.outputs.config_path }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Read job metadata
+        id: meta
+        env:
+          INPUT_JOB_ID: ${{ inputs.job_id }}
+          INPUT_PARTS: ${{ inputs.parts }}
+          CONFIG_PATH: cloud-jobs/${{ inputs.job_id }}/config.json
+        run: |
+          if [ ! -f "$CONFIG_PATH" ]; then
+            echo "Missing config file: $CONFIG_PATH" >&2
+            exit 1
+          fi
+          bun -e "
+            const fs = require('fs');
+            const job = JSON.parse(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'));
+            const fps = 30;
+            const sec = Math.max(4, Math.min(3600, Number(job.config.durationSec) || 120));
+            const totalFrames = Math.max(fps * 3, Math.round(sec * fps));
+            const reqParts = Math.max(1, Math.min(10, Number(process.env.INPUT_PARTS) || 10));
+            const effectiveParts = Math.max(1, Math.min(reqParts, Math.ceil(totalFrames / 60)));
+            const matrix = Array.from({ length: effectiveParts }, (_, i) => i);
+            const title = (job.title || ('Rubik ' + job.config.cols + 'x' + job.config.rows)).replace(/[\\r\\n]+/g, ' ').slice(0, 80);
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, 'job_id=' + process.env.INPUT_JOB_ID + '\n');
+            fs.appendFileSync(out, 'title=' + title + '\n');
+            fs.appendFileSync(out, 'effective_parts=' + effectiveParts + '\n');
+            fs.appendFileSync(out, 'matrix=' + JSON.stringify(matrix) + '\n');
+            fs.appendFileSync(out, 'config_path=' + process.env.CONFIG_PATH + '\n');
+          "
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install FFmpeg & Chromium dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || \
+          sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
+
+      - name: Install project dependencies
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Ensure headless Chromium for Remotion
+        run: npx remotion browser ensure
+
+      - name: Render shard ${{ matrix.part }}
+        env:
+          CONFIG_PATH: ${{ needs.prepare.outputs.config_path }}
+          PART_INDEX: ${{ matrix.part }}
+          TOTAL_PARTS: ${{ needs.prepare.outputs.effective_parts }}
+        run: |
+          PADDED=$(printf "%02d" "$PART_INDEX")
+          bunx tsx server/cloudRenderCli.ts \
+            --mode chunk \
+            --config "$CONFIG_PATH" \
+            --index "$PART_INDEX" \
+            --total-parts "$TOTAL_PARTS" \
+            --out "out/part_${PADDED}.mp4"
+
+      - name: Upload rendered shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: rubik-part-${{ matrix.part }}
+          path: out/part_*.mp4
+          retention-days: 7
+          if-no-files-found: error
+
+  stitch:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Install minimal dependencies
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Download all rendered shards
+        uses: actions/download-artifact@v4
+        with:
+          path: parts
+          pattern: rubik-part-*
+
+      - name: Stitch final MP4 with synced audio
+        env:
+          CONFIG_PATH: ${{ needs.prepare.outputs.config_path }}
+          JOB_ID: ${{ needs.prepare.outputs.job_id }}
+        run: |
+          bunx tsx server/cloudRenderCli.ts \
+            --mode stitch \
+            --config "$CONFIG_PATH" \
+            --parts-dir parts \
+            --output "out/rubik-${JOB_ID}.mp4"
+
+      - name: Upload final MP4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rubik-final-${{ needs.prepare.outputs.job_id }}
+          path: out/rubik-*.mp4
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release for direct MP4 download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ needs.prepare.outputs.job_id }}
+          TITLE: ${{ needs.prepare.outputs.title }}
+        run: |
+          TAG="cloud-render-${JOB_ID}"
+          MP4="out/rubik-${JOB_ID}.mp4"
+          gh release create "$TAG" "$MP4" \
+            --title "$TITLE" \
+            --notes "Rendered automatically via 10-runner GitHub Actions cloud pipeline (Job ID: ${JOB_ID})."

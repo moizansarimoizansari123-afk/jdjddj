@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -10,6 +11,11 @@ import {
   getReadyMp4Path,
   startVideoExportJob,
 } from './server/exportVideo.ts';
+import {
+  cancelCloudExportRun,
+  getCloudExportStatus,
+  startCloudExportJob,
+} from './server/githubCloudExport.ts';
 import {
   PROJECT_ZIP_FILENAME,
   ensureProjectZip,
@@ -380,6 +386,129 @@ async function startServer() {
       sendState(true);
     } catch {
       cleanup();
+    }
+  });
+
+  // ---- GitHub Actions Parallel Cloud Render (10 free runners on public repo) ----
+  app.get('/api/cloud-export/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const force = req.query.force === '1';
+      const status = await getCloudExportStatus(force);
+      res.json(status);
+    } catch (err) {
+      res.status(502).json({
+        configured: false,
+        repo: '',
+        branch: 'main',
+        missing: [],
+        message: err instanceof Error ? err.message : 'Failed to check GitHub Cloud Render status',
+        runs: [],
+      });
+    }
+  });
+
+  app.post('/api/cloud-export/start', async (req, res) => {
+    try {
+      const orientation = req.body?.orientation === 'vertical' ? 'vertical' : 'landscape';
+      const safeImageUrl = sanitizeDilemmaAssetSrc(req.body?.imageUrl);
+      if (!safeImageUrl) {
+        res.status(400).json({ error: 'Invalid image source for cloud render' });
+        return;
+      }
+      const cols = Number.isFinite(Number(req.body?.cols))
+        ? Math.max(2, Math.min(30, Math.round(Number(req.body.cols))))
+        : 10;
+      const rows = Number.isFinite(Number(req.body?.rows))
+        ? Math.max(2, Math.min(30, Math.round(Number(req.body.rows))))
+        : 10;
+      const cubeDim = Number(req.body?.cubeDim) === 3 ? 3 : 6;
+      const scrambleSeed = Number.isFinite(Number(req.body?.scrambleSeed))
+        ? Math.floor(Number(req.body.scrambleSeed))
+        : 583917;
+      const theme = req.body?.theme === 'warm-oak' ? 'warm-oak' : 'black-marble';
+      const lighting =
+        req.body?.lighting === 'golden-hour' || req.body?.lighting === 'soft-daylight'
+          ? req.body.lighting
+          : 'warm-studio';
+      const frameThickness = Number.isFinite(Number(req.body?.frameThickness))
+        ? Math.max(16, Math.min(40, Math.round(Number(req.body.frameThickness))))
+        : 30;
+      const cubeGap = Number.isFinite(Number(req.body?.cubeGap))
+        ? Math.max(0, Math.min(16, Number(req.body.cubeGap)))
+        : 7;
+      const solvePace =
+        req.body?.solvePace === 'calm' || req.body?.solvePace === 'brisk'
+          ? req.body.solvePace
+          : 'natural';
+      const quantizeMode = req.body?.quantizeMode === 'dither' ? 'dither' : 'nearest';
+      const darkMapping = req.body?.darkMapping === 'black' ? 'black' : 'blue';
+      const contrast = Number.isFinite(Number(req.body?.contrast))
+        ? Math.max(0.75, Math.min(1.65, Number(req.body.contrast)))
+        : 1.14;
+      const imageZoom = Number.isFinite(Number(req.body?.imageZoom))
+        ? Math.max(1.0, Math.min(1.6, Number(req.body.imageZoom)))
+        : 1.0;
+      const exportQuality = req.body?.exportQuality === '4k' ? '4k' : '1080p';
+      const musicVolume = Number.isFinite(Number(req.body?.musicVolume))
+        ? Math.max(0, Math.min(1, Number(req.body.musicVolume)))
+        : 0.22;
+      const durationSec = Number.isFinite(Number(req.body?.durationSec))
+        ? Math.max(4, Math.min(3600, Number(req.body.durationSec)))
+        : 120;
+      const rawBgmUrl = typeof req.body?.bgmUrl === 'string' ? req.body.bgmUrl.split('?')[0] : '';
+      const safeBgmUrl = sanitizeDilemmaAssetSrc(rawBgmUrl);
+      const parts = Number.isFinite(Number(req.body?.parts))
+        ? Math.max(1, Math.min(10, Math.round(Number(req.body.parts))))
+        : 10;
+
+      const result = await startCloudExportJob({
+        parts,
+        bgmUrl: safeBgmUrl,
+        config: {
+          imageUrl: safeImageUrl,
+          imageLabel: typeof req.body?.imageLabel === 'string' ? req.body.imageLabel.slice(0, 60) : 'Custom Mosaic',
+          cols,
+          rows,
+          cubeDim,
+          scrambleSeed,
+          theme,
+          showGridNumbers: req.body?.showGridNumbers !== false,
+          showNotationHud: req.body?.showNotationHud === true,
+          lighting,
+          frameThickness,
+          cubeGap,
+          solvePace,
+          quantizeMode,
+          darkMapping,
+          contrast,
+          imageZoom,
+          cameraTracking: req.body?.cameraTracking === true,
+          exportQuality,
+          musicVolume,
+          durationSec,
+          orientation,
+        },
+      });
+      console.log('[Server] Dispatched GitHub Cloud Render:', result);
+      res.json(result);
+    } catch (err) {
+      console.error('[Server] /api/cloud-export/start error:', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to start cloud render',
+      });
+    }
+  });
+
+  app.post('/api/cloud-export/cancel', async (req, res) => {
+    try {
+      const runId = Number(req.body?.runId);
+      await cancelCloudExportRun(runId);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to cancel cloud render',
+      });
     }
   });
 
