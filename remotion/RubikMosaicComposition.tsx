@@ -1446,7 +1446,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           </svg>
         </div>
 
-        {/* 4. OUTRO REVEAL TYPOGRAPHY: "CLOSE / EYES" (Left, White) & "YOUR / 90%" (Right, Red 90%!) */}
+        {/* 4. OUTRO REVEAL TYPOGRAPHY: "CLOSE / YOUR" (Left, White) & "EYES / 90%" (Right, Red 90%!) */}
         {textK > 0.005 && (
           <>
             <div
@@ -1487,7 +1487,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
                   textTransform: 'uppercase',
                 }}
               >
-                EYES
+                YOUR
               </div>
             </div>
 
@@ -1517,7 +1517,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
                   textTransform: 'uppercase',
                 }}
               >
-                YOUR
+                EYES
               </div>
               <div
                 style={{

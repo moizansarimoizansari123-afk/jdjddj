@@ -52,8 +52,19 @@ interface ExportStatus {
   error: string | null;
   completedChunks: number;
   totalChunks: number;
+  remainingChunks?: number;
   completedFrames?: number;
   totalFrames?: number;
+  remainingFrames?: number;
+  currentChunkIndex?: number;
+  currentChunkFramesDone?: number;
+  currentChunkFramesTotal?: number;
+  currentChunkFramesRemaining?: number;
+  currentChunkEncodedFrames?: number;
+  fps?: number;
+  etaSec?: number;
+  elapsedSec?: number;
+  availRamMb?: number;
 }
 
 const FPS = 30;
@@ -266,6 +277,12 @@ export const RubikMosaicStudio: React.FC = () => {
   const playerRef = useRef<PlayerRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollFailCountRef = useRef<number>(0);
+  const sseRef = useRef<EventSource | null>(null);
+  const sseFailCountRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+  const activeRenderingRef = useRef<boolean>(false);
 
   useEffect(() => {
     try {
@@ -317,10 +334,10 @@ export const RubikMosaicStudio: React.FC = () => {
     [config, bgmUrl]
   );
 
-  // Poll BGM status on mount
+  // Poll BGM status on mount (Rubik mode uses the uploaded Alone melodic lofi track)
   useEffect(() => {
     let alive = true;
-    fetch('/api/puzzle/bgm-status')
+    fetch('/api/puzzle/bgm-status?mode=rubik')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (alive && d?.available && d?.url) setBgmUrl(d.url);
@@ -331,27 +348,209 @@ export const RubikMosaicStudio: React.FC = () => {
     };
   }, []);
 
-  // Poll export status when rendering
-  useEffect(() => {
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const res = await fetch('/api/export/status');
-        if (!res.ok) return;
-        const data = (await res.json()) as ExportStatus;
-        setExportStatus(data);
-        if (data.status === 'rendering') {
-          timer = window.setTimeout(poll, 1200);
-        }
-      } catch {
-        // ignore transient poll error
-      }
-    };
-    void poll();
-    return () => {
-      if (timer) window.clearTimeout(timer);
-    };
+  const stopLiveUpdates = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (sseRef.current) {
+      sseRef.current.close();
+      sseRef.current = null;
+    }
   }, []);
+
+  const parseJsonSafe = useCallback(async <T,>(res: Response, fallbackError: string): Promise<T> => {
+    const rawText = await res.text();
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok) {
+      if (res.status === 429) {
+        const err = new Error(
+          'Server is temporarily rate-limited. Wait 30 seconds and click Retry Export (cached chunks are saved).'
+        ) as Error & { status?: number; retryAfterSec?: number };
+        err.status = 429;
+        const retryAfter = Number(res.headers.get('Retry-After'));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) {
+          err.retryAfterSec = Math.min(120, Math.round(retryAfter));
+        }
+        throw err;
+      }
+      const apiErr =
+        parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+          ? (parsed as { error: string }).error
+          : '';
+      const plain = rawText && rawText.length < 180 ? rawText.trim() : '';
+      const err = new Error(apiErr || plain || `${fallbackError} (HTTP ${res.status})`) as Error & {
+        status?: number;
+      };
+      err.status = res.status;
+      throw err;
+    }
+    if (parsed === null) {
+      throw new Error(fallbackError);
+    }
+    return parsed as T;
+  }, []);
+
+  const applyExportStatus = useCallback((data: ExportStatus) => {
+    activeRenderingRef.current = data.status === 'rendering';
+    setExportStatus(data);
+    if (data.status === 'error' && data.error) {
+      console.error('[Export UI] Render failed:', data.error);
+    } else if (data.status === 'ready') {
+      console.info('[Export UI] Render complete!', {
+        sizeBytes: data.fileSizeBytes,
+        chunks: data.totalChunks,
+      });
+    }
+  }, []);
+
+  const scheduleFallbackPollRef = useRef<(delayMs?: number) => void>(() => {});
+  const connectProgressStreamRef = useRef<() => void>(() => {});
+
+  const scheduleFallbackPoll = useCallback(
+    (delayMs = 10_000) => {
+      if (!mountedRef.current) return;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      pollTimerRef.current = window.setTimeout(async () => {
+        pollTimerRef.current = null;
+        if (!mountedRef.current) return;
+        try {
+          const res = await fetch('/api/export/status', { cache: 'no-store' });
+          const data = await parseJsonSafe<ExportStatus>(res, 'Could not read export status');
+          if (!mountedRef.current) return;
+          pollFailCountRef.current = 0;
+          setUploadError(null);
+          applyExportStatus(data);
+          if (data.status === 'rendering') {
+            // Try upgrading back to single-connection SSE after a successful poll
+            if (typeof EventSource !== 'undefined' && sseFailCountRef.current < 3) {
+              connectProgressStreamRef.current();
+            } else {
+              // Calm 10s interval (only 6 req/min) stays well below proxy rate limits
+              scheduleFallbackPollRef.current(10_000);
+            }
+          }
+        } catch (err) {
+          if (!mountedRef.current) return;
+          const status = (err as { status?: number })?.status;
+          const retryAfterSec = (err as { retryAfterSec?: number })?.retryAfterSec;
+          pollFailCountRef.current += 1;
+
+          // Never abort an active render due to proxy HTTP 429 rate limits!
+          if (status === 429) {
+            const waitSec = retryAfterSec ?? Math.min(60, 15 + pollFailCountRef.current * 10);
+            console.warn(
+              `[Export UI] Proxy rate limit (HTTP 429). Render continues in background; retrying in ${waitSec}s.`
+            );
+            setExportStatus((prev) =>
+              prev.status === 'rendering'
+                ? {
+                    ...prev,
+                    stage: `Live updates paused (rate limit) — render continues in background, checking in ${waitSec}s...`,
+                  }
+                : prev
+            );
+            if (activeRenderingRef.current) {
+              scheduleFallbackPollRef.current(waitSec * 1000);
+            }
+            return;
+          }
+
+          console.warn(`[Export UI] Status check failed (${pollFailCountRef.current}/15):`, err);
+          if (pollFailCountRef.current < 15 && activeRenderingRef.current) {
+            const waitSec = Math.min(30, 5 * pollFailCountRef.current);
+            setExportStatus((prev) =>
+              prev.status === 'rendering'
+                ? { ...prev, stage: `Reconnecting to render server (${pollFailCountRef.current}/15)...` }
+                : prev
+            );
+            scheduleFallbackPollRef.current(waitSec * 1000);
+          } else if (activeRenderingRef.current) {
+            const msg = 'Lost connection while checking export status. Cached chunks are saved — wait a moment and click Retry Export.';
+            setUploadError(msg);
+            activeRenderingRef.current = false;
+            setExportStatus((prev) => ({
+              ...prev,
+              status: 'error',
+              stage: 'Connection lost',
+              error: msg,
+            }));
+          }
+        }
+      }, delayMs);
+    },
+    [applyExportStatus, parseJsonSafe]
+  );
+
+  const connectProgressStream = useCallback(() => {
+    if (!mountedRef.current || typeof EventSource === 'undefined') {
+      scheduleFallbackPollRef.current(10_000);
+      return;
+    }
+    stopLiveUpdates();
+    try {
+      const es = new EventSource('/api/export/events');
+      sseRef.current = es;
+
+      es.onmessage = (event) => {
+        if (!mountedRef.current) return;
+        try {
+          const data = JSON.parse(event.data) as ExportStatus;
+          sseFailCountRef.current = 0;
+          pollFailCountRef.current = 0;
+          setUploadError(null);
+          applyExportStatus(data);
+          if (data.status !== 'rendering') {
+            es.close();
+            if (sseRef.current === es) sseRef.current = null;
+          }
+        } catch {
+          // ignore malformed event chunk
+        }
+      };
+
+      es.onerror = () => {
+        if (!mountedRef.current) return;
+        es.close();
+        if (sseRef.current === es) sseRef.current = null;
+        if (!activeRenderingRef.current) return;
+        sseFailCountRef.current += 1;
+        // Wait calmly before falling back so we never spam the proxy
+        const delayMs = sseFailCountRef.current <= 2 ? 8_000 : 12_000;
+        setExportStatus((prev) =>
+          prev.status === 'rendering'
+            ? { ...prev, stage: prev.stage.startsWith('Live updates paused') ? prev.stage : 'Reconnecting live progress stream...' }
+            : prev
+        );
+        scheduleFallbackPollRef.current(delayMs);
+      };
+    } catch {
+      scheduleFallbackPollRef.current(10_000);
+    }
+  }, [applyExportStatus, stopLiveUpdates]);
+
+  scheduleFallbackPollRef.current = scheduleFallbackPoll;
+  connectProgressStreamRef.current = connectProgressStream;
+
+  // Check export status once on mount; only subscribe if a render is active
+  useEffect(() => {
+    mountedRef.current = true;
+    scheduleFallbackPoll(50);
+    return () => {
+      mountedRef.current = false;
+      stopLiveUpdates();
+    };
+  }, [scheduleFallbackPoll, stopLiveUpdates]);
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -386,8 +585,7 @@ export const RubikMosaicStudio: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dataUrl }),
       });
-      const json = await resp.json();
-      if (!resp.ok) throw new Error(json?.error || 'Audio upload failed');
+      const json = await parseJsonSafe<{ url?: string; error?: string }>(resp, 'Audio upload failed');
       if (json?.url) setBgmUrl(json.url);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Music upload failed');
@@ -398,39 +596,41 @@ export const RubikMosaicStudio: React.FC = () => {
 
   const startExport = async () => {
     setUploadError(null);
+    pollFailCountRef.current = 0;
+    sseFailCountRef.current = 0;
+    stopLiveUpdates();
     try {
       const res = await fetch('/api/export/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           composition: 'rubik',
+          bgmUrl,
           ...config,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || 'Could not start export');
-      setExportStatus(data);
-      const poll = async () => {
-        const stRes = await fetch('/api/export/status');
-        if (!stRes.ok) return;
-        const st = (await stRes.json()) as ExportStatus;
-        setExportStatus(st);
-        if (st.status === 'rendering') {
-          window.setTimeout(poll, 1200);
-        }
-      };
-      window.setTimeout(poll, 1000);
+      const data = await parseJsonSafe<ExportStatus>(res, 'Could not start export');
+      applyExportStatus(data);
+      console.info('[Export UI] Export started:', data);
+      if (data.status === 'rendering') {
+        connectProgressStream();
+      }
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Export start failed');
+      const msg = err instanceof Error ? err.message : 'Export start failed';
+      console.error('[Export UI] Failed to start export:', msg);
+      setUploadError(msg);
     }
   };
 
   const cancelExport = async () => {
+    stopLiveUpdates();
+    activeRenderingRef.current = false;
     try {
       const res = await fetch('/api/export/cancel', { method: 'POST' });
-      if (res.ok) setExportStatus(await res.json());
-    } catch {
-      // ignore
+      const data = await parseJsonSafe<ExportStatus>(res, 'Could not cancel export');
+      applyExportStatus(data);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Could not cancel export');
     }
   };
 
@@ -556,35 +756,83 @@ export const RubikMosaicStudio: React.FC = () => {
         exportStatus.status === 'ready' ||
         exportStatus.status === 'error' ||
         uploadError) && (
-        <div className="px-4 lg:px-6 py-2 bg-[#14171d] border-b border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="px-4 lg:px-6 py-2.5 bg-[#14171d] border-b border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-col gap-1 min-w-0 flex-1">
             {exportStatus.status === 'rendering' && (
               <>
-                <div className="w-36 h-1.5 rounded-full bg-white/10 overflow-hidden shrink-0">
-                  <div
-                    className="h-full bg-[#d9924c] transition-all duration-300"
-                    style={{ width: `${Math.max(4, exportStatus.progress)}%` }}
-                  />
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-40 h-1.5 rounded-full bg-white/10 overflow-hidden shrink-0">
+                    <div
+                      className="h-full bg-[#d9924c] transition-all duration-300"
+                      style={{ width: `${Math.max(4, exportStatus.progress)}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-[#e3a05d] font-semibold tabular-nums shrink-0">
+                    {exportStatus.progress}%
+                  </span>
+                  <span className="text-zinc-200 truncate">{exportStatus.stage}</span>
                 </div>
-                <span className="text-zinc-200 truncate">{exportStatus.stage}</span>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] font-mono text-zinc-400 tabular-nums">
+                  <span>
+                    Chunks:{' '}
+                    <strong className="text-zinc-200">
+                      {exportStatus.completedChunks}/{exportStatus.totalChunks}
+                    </strong>{' '}
+                    ({exportStatus.remainingChunks ?? Math.max(0, exportStatus.totalChunks - exportStatus.completedChunks)} left)
+                  </span>
+                  {Boolean(exportStatus.currentChunkFramesTotal) && (
+                    <span>
+                      Chunk #{exportStatus.currentChunkIndex || exportStatus.completedChunks + 1} frames:{' '}
+                      <strong className="text-zinc-200">
+                        {exportStatus.currentChunkFramesDone ?? 0}/{exportStatus.currentChunkFramesTotal}
+                      </strong>{' '}
+                      ({exportStatus.currentChunkFramesRemaining ?? Math.max(0, (exportStatus.currentChunkFramesTotal ?? 0) - (exportStatus.currentChunkFramesDone ?? 0))} left)
+                    </span>
+                  )}
+                  {Boolean(exportStatus.totalFrames) && (
+                    <span>
+                      Total frames:{' '}
+                      <strong className="text-zinc-200">
+                        {exportStatus.completedFrames ?? 0}/{exportStatus.totalFrames}
+                      </strong>{' '}
+                      ({exportStatus.remainingFrames ?? Math.max(0, (exportStatus.totalFrames ?? 0) - (exportStatus.completedFrames ?? 0))} left)
+                    </span>
+                  )}
+                  {Boolean(exportStatus.fps && exportStatus.fps > 0) && (
+                    <span>{exportStatus.fps?.toFixed(2)} fps</span>
+                  )}
+                  {Boolean(exportStatus.etaSec && exportStatus.etaSec > 0) && (
+                    <span>ETA {formatClock(exportStatus.etaSec ?? 0)}</span>
+                  )}
+                </div>
               </>
             )}
             {exportStatus.status === 'ready' && (
               <span className="text-emerald-400 font-medium">
                 MP4 ready ({formatBytes(exportStatus.fileSizeBytes)}) — {exportStatus.orientation === 'vertical' ? '9:16 Shorts' : '16:9 Landscape'}
+                {exportStatus.totalFrames ? ` · ${exportStatus.totalFrames} frames · ${exportStatus.totalChunks} chunks` : ''}
               </span>
             )}
             {(exportStatus.status === 'error' || uploadError) && (
-              <span className="text-red-400 font-medium truncate">
+              <span className="text-red-400 font-medium break-words">
                 {uploadError || exportStatus.error}
               </span>
             )}
           </div>
+          {exportStatus.status === 'error' && (
+            <button
+              type="button"
+              onClick={startExport}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#d9924c] hover:bg-[#e3a05d] text-zinc-950 font-bold cursor-pointer shrink-0"
+            >
+              Retry Export
+            </button>
+          )}
           {exportStatus.status === 'ready' && (
             <a
               href="/api/export/download"
               download
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold"
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               Download MP4

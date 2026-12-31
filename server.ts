@@ -40,9 +40,23 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   const bgmTargetPath = path.resolve(process.cwd(), 'public', 'assets', 'puzzle', 'bgm_purpose.mp3');
+  const rubikBgmRelPath = '/assets/aistudio/__Melodic_Lofi_Chill__Music_For_Videos__-_Alone_by_Alex_Productions____67abcecf.mp3';
+  const rubikBgmDiskPath = path.resolve(process.cwd(), 'public', rubikBgmRelPath.slice(1));
 
-  app.get('/api/puzzle/bgm-status', (_req, res) => {
+  app.get('/api/puzzle/bgm-status', (req, res) => {
     try {
+      const isRubik = req.query.mode === 'rubik';
+      if (isRubik && fs.existsSync(rubikBgmDiskPath)) {
+        const stat = fs.statSync(rubikBgmDiskPath);
+        if (stat.isFile() && stat.size > 10_000) {
+          res.json({
+            available: true,
+            url: `${rubikBgmRelPath}?v=${Math.floor(stat.mtimeMs)}`,
+            sizeBytes: stat.size,
+          });
+          return;
+        }
+      }
       const exists = fs.existsSync(bgmTargetPath) && fs.statSync(bgmTargetPath).size > 10_000;
       res.json({
         available: exists,
@@ -241,6 +255,9 @@ async function startServer() {
         ? Math.max(1.0, Math.min(1.6, Number(req.body.imageZoom)))
         : 1.0;
 
+      const rawBgmUrl = typeof req.body?.bgmUrl === 'string' ? req.body.bgmUrl.split('?')[0] : '';
+      const safeBgmUrl = sanitizeDilemmaAssetSrc(rawBgmUrl);
+
       console.log(`[Server] POST /api/export/start (${composition})`, {
         orientation,
         theme,
@@ -252,8 +269,10 @@ async function startServer() {
         solvePace,
         exportQuality,
         musicVolume,
+        bgmUrl: safeBgmUrl ?? '(default)',
         durationSec,
         hasCustomImage: Boolean(safeImageUrl?.startsWith('data:')),
+        force,
       });
 
       const state = await startVideoExportJob({
@@ -283,6 +302,7 @@ async function startServer() {
         cameraTracking,
         exportQuality,
         musicVolume,
+        bgmUrl: safeBgmUrl,
         durationSec,
         orientation,
         force,
@@ -301,7 +321,66 @@ async function startServer() {
   });
 
   app.get('/api/export/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json(getExportState());
+  });
+
+  // Single-connection Server-Sent Events stream for live export progress
+  // Prevents aggressive client polling from hitting Cloud Run / proxy HTTP 429 rate limits.
+  app.get('/api/export/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    let lastPayload = '';
+    let lastHeartbeat = Date.now();
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+    };
+
+    const sendState = (force = false) => {
+      if (closed || res.writableEnded) return false;
+      const state = getExportState();
+      const payload = JSON.stringify(state);
+      if (force || payload !== lastPayload) {
+        lastPayload = payload;
+        lastHeartbeat = Date.now();
+        res.write(`data: ${payload}\n\n`);
+      } else if (Date.now() - lastHeartbeat >= 20_000) {
+        lastHeartbeat = Date.now();
+        res.write(': keepalive\n\n');
+      }
+      if (state.status !== 'rendering') {
+        cleanup();
+        res.end();
+        return false;
+      }
+      return true;
+    };
+
+    const timer = setInterval(() => {
+      try {
+        sendState(false);
+      } catch {
+        cleanup();
+      }
+    }, 2_500);
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    req.on('error', cleanup);
+
+    try {
+      sendState(true);
+    } catch {
+      cleanup();
+    }
   });
 
   app.get('/api/export/chunk', (req, res) => {
