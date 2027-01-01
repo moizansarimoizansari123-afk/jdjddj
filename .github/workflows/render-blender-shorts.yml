@@ -81,16 +81,24 @@ jobs:
             const fs = require('fs');
             const info = JSON.parse(process.argv[1]);
             const mode = info.blenderMode;
+            const aspect = info.aspect || '9:16';
             const totalFrames = Number(info.totalFrames) || 1;
-            const reqParts = mode === 'still' ? 1 : Math.max(1, Math.min(10, Number(process.env.INPUT_PARTS) || 4));
-            const effectiveParts = mode === 'still' ? 1 : Math.max(1, Math.min(reqParts, Math.ceil(totalFrames / 12)));
-            const matrix = Array.from({ length: effectiveParts }, (_, i) => i);
+            const reqParts = Math.max(1, Math.min(10, Number(process.env.INPUT_PARTS) || 10));
+            let effectiveParts;
+            let matrix;
+            if (mode === 'still') {
+              matrix = aspect === '16:9' ? [0, 1, 2, 3, 4] : [0, 1, 2];
+              effectiveParts = matrix.length;
+            } else {
+              effectiveParts = Math.max(1, Math.min(reqParts, Math.ceil(totalFrames / 12)));
+              matrix = Array.from({ length: effectiveParts }, (_, i) => i);
+            }
             const scene = JSON.parse(fs.readFileSync(info.scenePath, 'utf8'));
             const title = (scene.title || 'Rubik 3D').replace(/[\r\n]+/g, ' ').slice(0, 80);
             const out = process.env.GITHUB_OUTPUT;
             fs.appendFileSync(out, 'job_id=' + process.env.INPUT_JOB_ID + '\n');
             fs.appendFileSync(out, 'render_mode=' + mode + '\n');
-            fs.appendFileSync(out, 'aspect_ratio=' + (info.aspect || '9:16') + '\n');
+            fs.appendFileSync(out, 'aspect_ratio=' + aspect + '\n');
             fs.appendFileSync(out, 'enable_outro_overlay=' + (info.enableOutroOverlay ? 'true' : 'false') + '\n');
             fs.appendFileSync(out, 'title=' + title + '\n');
             fs.appendFileSync(out, 'total_frames=' + totalFrames + '\n');
@@ -148,14 +156,37 @@ jobs:
           sudo tar -xf /tmp/blender.tar.xz -C /opt/blender-3.6.17 --strip-components=1
           rm -f /tmp/blender.tar.xz
 
-      - name: Render 3D Hero Still (PNG)
+      - name: Render 3D Storyboard Still ${{ matrix.part }}
         if: needs.prepare.outputs.render_mode == 'still'
         timeout-minutes: 15
+        env:
+          PART_INDEX: ${{ matrix.part }}
+          ASPECT_RATIO: ${{ needs.prepare.outputs.aspect_ratio }}
         run: |
+          if [ "$ASPECT_RATIO" = "16:9" ]; then
+            case "$PART_INDEX" in
+              0) SHOT="hook"; LABEL="01_hook_drop" ;;
+              1) SHOT="gather"; LABEL="02_gather_left" ;;
+              2) SHOT="pickup"; LABEL="03_hand_pickup" ;;
+              3) SHOT="placing"; LABEL="04_hand_placing" ;;
+              4) SHOT="final"; LABEL="05_final_hero" ;;
+              *) SHOT="placing"; LABEL="04_hand_placing" ;;
+            esac
+          else
+            case "$PART_INDEX" in
+              0) SHOT="hook"; LABEL="01_hook" ;;
+              1) SHOT="placing"; LABEL="02_mid_solve" ;;
+              2) SHOT="final"; LABEL="03_final_hero" ;;
+              *) SHOT="placing"; LABEL="02_mid_solve" ;;
+            esac
+          fi
+          echo "Rendering storyboard still ${LABEL} (shot=${SHOT})..."
+          mkdir -p out
           /opt/blender-3.6.17/blender --background --python blender/render_rubik.py -- \
             --scene blender_out/blender_scene.json \
             --mode still \
-            --out out/rubik_3d_preview.png
+            --still-shot "$SHOT" \
+            --out "out/scene_${LABEL}.png"
 
       - name: Render 3D Shard ${{ matrix.part }}
         if: needs.prepare.outputs.render_mode != 'still'
@@ -201,7 +232,7 @@ jobs:
           name: blender-part-${{ matrix.part }}
           path: |
             out/part_*.mp4
-            out/rubik_3d_preview.png
+            out/scene_*.png
           retention-days: 7
           if-no-files-found: error
 
@@ -235,19 +266,23 @@ jobs:
         with:
           path: dl
 
-      - name: Publish 3D Hero Still Preview
+      - name: Publish 3D Storyboard Preview Gallery
         if: needs.prepare.outputs.render_mode == 'still'
         env:
           GH_TOKEN: ${{ github.token }}
           JOB_ID: ${{ needs.prepare.outputs.job_id }}
+          ASPECT_RATIO: ${{ needs.prepare.outputs.aspect_ratio }}
           TITLE: ${{ needs.prepare.outputs.title }}
         run: |
           mkdir -p out
-          cp "dl/blender-part-0/rubik_3d_preview.png" "out/rubik-3d-${JOB_ID}.png"
+          find dl -type f -name "scene_*.png" | sort | while IFS= read -r f; do
+            cp "$f" "out/$(basename "$f")"
+          done
+          ls -lh out/scene_*.png
           TAG="cloud-render-${JOB_ID}"
-          gh release create "$TAG" "out/rubik-3d-${JOB_ID}.png" \
-            --title "3D Still: ${TITLE}" \
-            --notes "Real Blender Cycles 3D preview still (Job ID: ${JOB_ID})."
+          gh release create "$TAG" out/scene_*.png \
+            --title "3D Previews (${ASPECT_RATIO}): ${TITLE}" \
+            --notes "Real Blender Cycles 3D storyboard previews (Job ID: ${JOB_ID})."
 
       - name: Stitch final 3D Shorts MP4 with outro text & synced audio
         if: needs.prepare.outputs.render_mode != 'still'

@@ -30,6 +30,13 @@ export interface CloudShardProgress {
   errorMessage: string | null;
 }
 
+export interface CloudPreviewAsset {
+  name: string;
+  label: string;
+  url: string;
+  size: number;
+}
+
 export interface CloudExportRun {
   id: number;
   name: string;
@@ -61,6 +68,7 @@ export interface CloudExportRun {
   engine?: CloudEngine;
   blenderMode?: BlenderMode;
   assetType?: 'mp4' | 'png';
+  previewAssets?: CloudPreviewAsset[];
 }
 
 export interface CloudExportStatusResponse {
@@ -332,11 +340,14 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
   }
   mergedRawRuns.sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
 
-  // Fetch recent releases once to match direct MP4 / PNG downloads
-  const releaseByTag = new Map<string, { url: string; size: number; assetType: 'mp4' | 'png' }>();
+  // Fetch recent releases once to match direct MP4 / multi-PNG preview galleries
+  const releaseByTag = new Map<
+    string,
+    { url: string; size: number; assetType: 'mp4' | 'png'; previews: CloudPreviewAsset[] }
+  >();
   try {
     const relRes = await ghFetch(
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/releases?per_page=25`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/releases?per_page=15`,
       env.token
     );
     if (relRes.ok) {
@@ -344,15 +355,44 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
         tag_name: string;
         assets?: Array<{ name: string; browser_download_url: string; size: number }>;
       }>;
+      const formatPreviewLabel = (fname: string, idx: number): string => {
+        const lower = fname.toLowerCase();
+        if (lower.includes('hook')) return '1. Hook Drop';
+        if (lower.includes('gather')) return '2. Gather Left';
+        if (lower.includes('pickup')) return '3. Hand Pickup';
+        if (lower.includes('placing')) return '4. Hand Placing';
+        if (lower.includes('mid_solve')) return '2. Mid Solve';
+        if (lower.includes('final')) return 'Final Hero';
+        return `Scene ${idx + 1}`;
+      };
       for (const rel of releases) {
         const mp4 = rel.assets?.find((a) => a.name.toLowerCase().endsWith('.mp4'));
         if (mp4 && mp4.browser_download_url) {
-          releaseByTag.set(rel.tag_name, { url: mp4.browser_download_url, size: mp4.size || 0, assetType: 'mp4' });
+          releaseByTag.set(rel.tag_name, {
+            url: mp4.browser_download_url,
+            size: mp4.size || 0,
+            assetType: 'mp4',
+            previews: [],
+          });
           continue;
         }
-        const png = rel.assets?.find((a) => a.name.toLowerCase().endsWith('.png'));
-        if (png && png.browser_download_url) {
-          releaseByTag.set(rel.tag_name, { url: png.browser_download_url, size: png.size || 0, assetType: 'png' });
+        const pngs = (rel.assets || [])
+          .filter((a) => a.name.toLowerCase().endsWith('.png') && a.browser_download_url)
+          .sort((a, b) => a.name.localeCompare(b.name));
+        if (pngs.length > 0) {
+          const previews = pngs.map((p, i) => ({
+            name: p.name,
+            label: formatPreviewLabel(p.name, i),
+            url: p.browser_download_url,
+            size: p.size || 0,
+          }));
+          const best = pngs.find((p) => p.name.includes('placing') || p.name.includes('final')) || pngs[0];
+          releaseByTag.set(rel.tag_name, {
+            url: best.browser_download_url,
+            size: best.size || 0,
+            assetType: 'png',
+            previews,
+          });
         }
       }
     }
@@ -361,7 +401,8 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
   }
 
   const nowMs = Date.now();
-  const rawRuns = mergedRawRuns.slice(0, 6);
+  // Keep UI ultra-clean & lightweight: show only the single latest cloud render run!
+  const rawRuns = mergedRawRuns.slice(0, 1);
   const runs: CloudExportRun[] = await Promise.all(
     rawRuns.map(async (r) => {
       const isBlender =
@@ -589,6 +630,7 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
         engine,
         blenderMode,
         assetType: rel?.assetType,
+        previewAssets: rel?.previews && rel.previews.length > 0 ? rel.previews : undefined,
       };
     })
   );
@@ -639,6 +681,79 @@ async function putRepoFile(opts: {
     const errText = await res.text().catch(() => '');
     throw new Error(`Failed to upload ${opts.filePath} to GitHub (HTTP ${res.status}): ${errText.slice(0, 180)}`);
   }
+}
+
+export async function cleanupOldCloudRuns(options?: { deleteReleases?: boolean }): Promise<{
+  deletedRuns: number;
+  deletedReleases: number;
+}> {
+  const env = getEnvConfig();
+  if (!env.configured) return { deletedRuns: 0, deletedReleases: 0 };
+  const [owner, repoName] = env.repo.split('/');
+  let deletedRuns = 0;
+  let deletedReleases = 0;
+
+  for (const wf of [WORKFLOW_FILE, BLENDER_WORKFLOW_FILE]) {
+    try {
+      const res = await ghFetch(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${wf}/runs?per_page=25`,
+        env.token
+      );
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        workflow_runs?: Array<{ id: number; status: string }>;
+      };
+      const doneRuns = (json.workflow_runs || []).filter((r) => r.status === 'completed');
+      await Promise.all(
+        doneRuns.map(async (r) => {
+          try {
+            const del = await ghFetch(
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${r.id}`,
+              env.token,
+              { method: 'DELETE' }
+            );
+            if (del.status === 204 || del.ok) deletedRuns += 1;
+          } catch {
+            // non-fatal
+          }
+        })
+      );
+    } catch {
+      // non-fatal
+    }
+  }
+
+  if (options?.deleteReleases) {
+    try {
+      const relRes = await ghFetch(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/releases?per_page=25`,
+        env.token
+      );
+      if (relRes.ok) {
+        const rels = (await relRes.json()) as Array<{ id: number; tag_name: string }>;
+        const oldCloud = rels.filter((rel) => rel.tag_name.startsWith('cloud-render-'));
+        await Promise.all(
+          oldCloud.map(async (rel) => {
+            try {
+              const del = await ghFetch(
+                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/releases/${rel.id}`,
+                env.token,
+                { method: 'DELETE' }
+              );
+              if (del.status === 204 || del.ok) deletedReleases += 1;
+            } catch {
+              // non-fatal
+            }
+          })
+        );
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  clearCloudStatusCache();
+  return { deletedRuns, deletedReleases };
 }
 
 export async function startCloudExportJob(args: {
@@ -700,9 +815,13 @@ export async function startCloudExportJob(args: {
     }
   }
 
+  // Auto-cleanup old completed runs & old releases before starting the fresh render!
+  void cleanupOldCloudRuns({ deleteReleases: true }).catch(() => {});
+
   const jobId = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const rawParts = Math.max(1, Math.min(10, Math.round(Number(args.parts) || 4)));
-  const parts = isBlender && blenderMode === 'still' ? 1 : rawParts;
+  // Public repo always uses full free 10× parallel speed automatically!
+  const autoParts = 10;
+  const parts = isBlender && blenderMode === 'still' ? (engine === 'blender-long' ? 5 : 3) : autoParts;
   const title = isBlender
     ? `Blender 3D ${engine === 'blender-long' ? 'Long' : 'Shorts'} (${blenderMode}) ${effectiveConfig.cols}x${effectiveConfig.rows} ${blenderAspect} (${jobId})`
     : `Rubik ${effectiveConfig.cols}x${effectiveConfig.rows} ${effectiveConfig.orientation === 'vertical' ? '9:16' : '16:9'} (${jobId})`;

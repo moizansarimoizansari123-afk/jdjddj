@@ -13,6 +13,7 @@ import {
 } from './server/exportVideo.ts';
 import {
   cancelCloudExportRun,
+  cleanupOldCloudRuns,
   getCloudExportStatus,
   startCloudExportJob,
 } from './server/githubCloudExport.ts';
@@ -528,6 +529,17 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to cancel cloud render',
+      });
+    }
+  });
+
+  app.post('/api/cloud-export/cleanup', async (_req, res) => {
+    try {
+      const result = await cleanupOldCloudRuns({ deleteReleases: true });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to clear old cloud renders',
       });
     }
   });

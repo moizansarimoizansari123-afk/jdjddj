@@ -280,7 +280,7 @@ export const RubikMosaicStudio: React.FC = () => {
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
-  const [cloudParts, setCloudParts] = useState<number>(4);
+  const [cloudParts] = useState<number>(10);
   const [cloudStatus, setCloudStatus] = useState<{
     configured: boolean;
     repo: string;
@@ -332,6 +332,7 @@ export const RubikMosaicStudio: React.FC = () => {
       engine?: 'remotion' | 'blender-shorts' | 'blender-long';
       blenderMode?: 'still' | 'test5s' | 'full';
       assetType?: 'mp4' | 'png';
+      previewAssets?: Array<{ name: string; label: string; url: string; size: number }>;
     }>;
   } | null>(null);
 
@@ -865,6 +866,24 @@ export const RubikMosaicStudio: React.FC = () => {
     }
   };
 
+  const clearOldCloudRuns = async () => {
+    setCloudError(null);
+    setCloudBusy(true);
+    try {
+      const res = await fetch('/api/cloud-export/cleanup', { method: 'POST' });
+      const data = await parseJsonSafe<{ deletedRuns: number; deletedReleases: number }>(
+        res,
+        'Could not clear old cloud renders'
+      );
+      setCloudNotice(`Cleaned up ${data.deletedRuns} old run(s) & ${data.deletedReleases} release(s).`);
+      void refreshCloudStatus(true);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Could not clear old renders');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
   const cancelCloudRun = async (runId: number) => {
     setCloudError(null);
     try {
@@ -1040,20 +1059,19 @@ export const RubikMosaicStudio: React.FC = () => {
               )}
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <div className="flex items-center rounded-md bg-white/5 border border-white/10 p-0.5 text-[11px] font-mono">
-                {[4, 10].map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() => setCloudParts(n)}
-                    className={`px-2 py-0.5 rounded cursor-pointer ${
-                      cloudParts === n ? 'bg-sky-500 text-zinc-950 font-bold' : 'text-zinc-300 hover:text-white'
-                    }`}
-                  >
-                    {n}×
-                  </button>
-                ))}
-              </div>
+              <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-sky-200 font-mono text-[10.5px] font-bold">
+                10× Auto
+              </span>
+              <button
+                type="button"
+                disabled={cloudBusy}
+                onClick={() => void clearOldCloudRuns()}
+                title="Delete completed old cloud runs & releases to keep GitHub and UI clean"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/15 disabled:opacity-50 text-zinc-200 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                Clear Old
+              </button>
               <button
                 type="button"
                 onClick={() => void refreshCloudStatus(true)}
@@ -1069,7 +1087,7 @@ export const RubikMosaicStudio: React.FC = () => {
                 title={
                   hasActiveCloudRun
                     ? 'A cloud render is already running — wait for it to finish or cancel it first'
-                    : 'Start a new cloud render on GitHub Actions'
+                    : 'Start a new cloud render at full 10× parallel speed on GitHub Actions'
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold cursor-pointer"
               >
@@ -1078,7 +1096,7 @@ export const RubikMosaicStudio: React.FC = () => {
                   ? 'Starting...'
                   : hasActiveCloudRun
                     ? 'Render in progress...'
-                    : `Start Cloud Render (${cloudParts}×)`}
+                    : 'Start Cloud Render'}
               </button>
               <button
                 type="button"
@@ -1305,6 +1323,29 @@ export const RubikMosaicStudio: React.FC = () => {
                         <span>Elapsed {formatClock(run.elapsedSec ?? 0)}</span>
                       )}
                     </div>
+
+                    {run.previewAssets && run.previewAssets.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[10.5px] font-semibold text-zinc-300 mr-1">
+                          Storyboard Previews:
+                        </span>
+                        {run.previewAssets.map((pa) =>
+                          isSafeHttpsUrl(pa.url) ? (
+                            <a
+                              key={pa.name}
+                              href={pa.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-[11px] font-semibold"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              {pa.label}
+                              {pa.size > 0 ? ` (${formatBytes(pa.size)})` : ''}
+                            </a>
+                          ) : null
+                        )}
+                      </div>
+                    )}
 
                     {run.stallWarning && (
                       <div className="px-2.5 py-1.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[11px] leading-relaxed">
