@@ -1,0 +1,275 @@
+name: Render Blender 3D Shorts (9:16)
+run-name: "Blender 3D Shorts (${{ inputs.render_mode }} · ${{ inputs.job_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Job folder ID inside cloud-jobs/'
+        required: true
+        type: string
+      render_mode:
+        description: 'still (1 hero 3D PNG), test5s (5s clip), or full (full 9:16 Shorts)'
+        required: false
+        default: 'still'
+        type: string
+      parts:
+        description: 'Parallel runners for animation (1-10)'
+        required: false
+        default: '4'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      job_id: ${{ steps.meta.outputs.job_id }}
+      render_mode: ${{ steps.meta.outputs.render_mode }}
+      title: ${{ steps.meta.outputs.title }}
+      total_frames: ${{ steps.meta.outputs.total_frames }}
+      fps: ${{ steps.meta.outputs.fps }}
+      outro_start_sec: ${{ steps.meta.outputs.outro_start_sec }}
+      effective_parts: ${{ steps.meta.outputs.effective_parts }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Prepare Blender 3D scene JSON & outro overlay
+        id: meta
+        env:
+          INPUT_JOB_ID: ${{ inputs.job_id }}
+          INPUT_MODE: ${{ inputs.render_mode }}
+          INPUT_PARTS: ${{ inputs.parts }}
+        run: |
+          CONFIG_PATH="cloud-jobs/${INPUT_JOB_ID}/config.json"
+          if [ ! -f "$CONFIG_PATH" ]; then
+            echo "Missing config file: $CONFIG_PATH" >&2
+            exit 1
+          fi
+          INFO=$(bunx tsx blender/prepare_blender_job.ts \
+            --mode prepare \
+            --config "$CONFIG_PATH" \
+            --blender-mode "$INPUT_MODE" \
+            --out "blender_out" | tail -n 1)
+          echo "PREP=$INFO"
+          bun -e "
+            const fs = require('fs');
+            const info = JSON.parse(process.argv[1]);
+            const mode = info.blenderMode;
+            const totalFrames = Number(info.totalFrames) || 1;
+            const reqParts = mode === 'still' ? 1 : Math.max(1, Math.min(10, Number(process.env.INPUT_PARTS) || 4));
+            const effectiveParts = mode === 'still' ? 1 : Math.max(1, Math.min(reqParts, Math.ceil(totalFrames / 12)));
+            const matrix = Array.from({ length: effectiveParts }, (_, i) => i);
+            const scene = JSON.parse(fs.readFileSync(info.scenePath, 'utf8'));
+            const title = (scene.title || 'Rubik 3D Shorts').replace(/[\r\n]+/g, ' ').slice(0, 80);
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, 'job_id=' + process.env.INPUT_JOB_ID + '\n');
+            fs.appendFileSync(out, 'render_mode=' + mode + '\n');
+            fs.appendFileSync(out, 'title=' + title + '\n');
+            fs.appendFileSync(out, 'total_frames=' + totalFrames + '\n');
+            fs.appendFileSync(out, 'fps=' + info.fps + '\n');
+            fs.appendFileSync(out, 'outro_start_sec=' + scene.outroStartSec + '\n');
+            fs.appendFileSync(out, 'effective_parts=' + effectiveParts + '\n');
+            fs.appendFileSync(out, 'matrix=' + JSON.stringify(matrix) + '\n');
+          " "$INFO"
+
+      - name: Upload prepared Blender scene
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-scene-${{ inputs.job_id }}
+          path: blender_out/*
+          retention-days: 3
+          if-no-files-found: error
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prepared Blender scene
+        uses: actions/download-artifact@v4
+        with:
+          name: blender-scene-${{ needs.prepare.outputs.job_id }}
+          path: blender_out
+
+      - name: Install FFmpeg & libs
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg xz-utils libxi6 libxrender1 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libgl1
+
+      - name: Cache Blender 3.6.17 LTS
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender-3.6.17
+          key: blender-3.6.17-linux-x64
+
+      - name: Download Blender 3.6.17 LTS (if not cached)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        run: |
+          curl -sSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender3.6/blender-3.6.17-linux-x64.tar.xz
+          sudo mkdir -p /opt/blender-3.6.17
+          sudo tar -xf /tmp/blender.tar.xz -C /opt/blender-3.6.17 --strip-components=1
+          rm -f /tmp/blender.tar.xz
+
+      - name: Render 3D Hero Still (PNG)
+        if: needs.prepare.outputs.render_mode == 'still'
+        timeout-minutes: 15
+        run: |
+          /opt/blender-3.6.17/blender --background --python blender/render_rubik.py -- \
+            --scene blender_out/blender_scene.json \
+            --mode still \
+            --out out/rubik_3d_preview.png
+
+      - name: Render 3D Shard ${{ matrix.part }}
+        if: needs.prepare.outputs.render_mode != 'still'
+        timeout-minutes: 95
+        env:
+          PART_INDEX: ${{ matrix.part }}
+          TOTAL_PARTS: ${{ needs.prepare.outputs.effective_parts }}
+          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
+          FPS: ${{ needs.prepare.outputs.fps }}
+        run: |
+          BASE=$((TOTAL_FRAMES / TOTAL_PARTS))
+          REM=$((TOTAL_FRAMES % TOTAL_PARTS))
+          if [ "$PART_INDEX" -lt "$REM" ]; then
+            START=$((PART_INDEX * (BASE + 1) + 1))
+            SIZE=$((BASE + 1))
+          else
+            START=$((REM * (BASE + 1) + (PART_INDEX - REM) * BASE + 1))
+            SIZE=$BASE
+          fi
+          END=$((START + SIZE - 1))
+          PADDED=$(printf "%02d" "$PART_INDEX")
+          echo "Rendering Blender shard $((PART_INDEX+1))/$TOTAL_PARTS: frames $START..$END ($SIZE f)"
+
+          /opt/blender-3.6.17/blender --background --python blender/render_rubik.py -- \
+            --scene blender_out/blender_scene.json \
+            --mode chunk \
+            --start "$START" \
+            --end "$END" \
+            --part "$PART_INDEX" \
+            --total-parts "$TOTAL_PARTS" \
+            --out "out/part_${PADDED}.mp4"
+
+          ffmpeg -y -hide_banner -loglevel error \
+            -framerate "$FPS" \
+            -start_number "$START" \
+            -i "out/frames_part_${PADDED}/f_%05d.png" \
+            -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p \
+            "out/part_${PADDED}.mp4"
+
+      - name: Upload rendered output
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-part-${{ matrix.part }}
+          path: |
+            out/part_*.mp4
+            out/rubik_3d_preview.png
+          retention-days: 7
+          if-no-files-found: error
+
+  stitch:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Install dependencies
+        if: needs.prepare.outputs.render_mode != 'still'
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Download prepared scene & rendered parts
+        uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Publish 3D Hero Still Preview
+        if: needs.prepare.outputs.render_mode == 'still'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ needs.prepare.outputs.job_id }}
+          TITLE: ${{ needs.prepare.outputs.title }}
+        run: |
+          mkdir -p out
+          cp "dl/blender-part-0/rubik_3d_preview.png" "out/rubik-3d-${JOB_ID}.png"
+          TAG="cloud-render-${JOB_ID}"
+          gh release create "$TAG" "out/rubik-3d-${JOB_ID}.png" \
+            --title "3D Still: ${TITLE}" \
+            --notes "Real Blender Cycles 3D preview still (Job ID: ${JOB_ID})."
+
+      - name: Stitch final 3D Shorts MP4 with outro text & synced audio
+        if: needs.prepare.outputs.render_mode != 'still'
+        env:
+          JOB_ID: ${{ needs.prepare.outputs.job_id }}
+          OUTRO_START: ${{ needs.prepare.outputs.outro_start_sec }}
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ needs.prepare.outputs.title }}
+        run: |
+          mkdir -p out
+          find dl -name "part_*.mp4" | sort | awk '{print "file \x27" $0 "\x27"}' > out/parts.txt
+          cat out/parts.txt
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i out/parts.txt -c copy out/raw_video.mp4
+
+          bunx tsx blender/prepare_blender_job.ts \
+            --mode audio \
+            --scene "dl/blender-scene-${JOB_ID}/blender_scene.json" \
+            --out out/master_audio.m4a
+
+          OVERLAY="dl/blender-scene-${JOB_ID}/outro_overlay.png"
+          FINAL="out/rubik-3d-${JOB_ID}.mp4"
+
+          ffmpeg -y -hide_banner -loglevel error \
+            -i out/raw_video.mp4 \
+            -loop 1 -i "$OVERLAY" \
+            -i out/master_audio.m4a \
+            -filter_complex "[1:v]format=rgba,fade=t=in:st=${OUTRO_START}:d=0.6:alpha=1[ovr];[0:v][ovr]overlay=0:0:enable='gte(t,${OUTRO_START})'[vout]" \
+            -map "[vout]" -map 2:a \
+            -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p \
+            -c:a copy -shortest -movflags +faststart \
+            "$FINAL"
+
+          TAG="cloud-render-${JOB_ID}"
+          gh release create "$TAG" "$FINAL" \
+            --title "3D Shorts: ${TITLE}" \
+            --notes "Real Blender Cycles 3D 9:16 Shorts MP4 with Alone BGM & SFX (Job ID: ${JOB_ID})."

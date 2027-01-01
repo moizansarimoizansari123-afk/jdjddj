@@ -410,7 +410,17 @@ async function startServer() {
 
   app.post('/api/cloud-export/start', async (req, res) => {
     try {
-      const orientation = req.body?.orientation === 'vertical' ? 'vertical' : 'landscape';
+      const engine = req.body?.engine === 'blender-shorts' ? 'blender-shorts' : 'remotion';
+      const blenderMode =
+        req.body?.blenderMode === 'test5s' || req.body?.blenderMode === 'full'
+          ? req.body.blenderMode
+          : 'still';
+      const orientation =
+        engine === 'blender-shorts'
+          ? 'vertical'
+          : req.body?.orientation === 'vertical'
+            ? 'vertical'
+            : 'landscape';
       const safeImageUrl = sanitizeDilemmaAssetSrc(req.body?.imageUrl);
       if (!safeImageUrl) {
         res.status(400).json({ error: 'Invalid image source for cloud render' });
@@ -465,6 +475,8 @@ async function startServer() {
       const result = await startCloudExportJob({
         parts,
         bgmUrl: safeBgmUrl,
+        engine,
+        blenderMode: engine === 'blender-shorts' ? blenderMode : undefined,
         config: {
           imageUrl: safeImageUrl,
           imageLabel: typeof req.body?.imageLabel === 'string' ? req.body.imageLabel.slice(0, 60) : 'Custom Mosaic',

@@ -2,10 +2,14 @@ import crypto from 'crypto';
 import type { RubikMosaicConfig } from '../data/rubikMosaicTypes.ts';
 
 const WORKFLOW_FILE = 'render-rubik.yml';
+const BLENDER_WORKFLOW_FILE = 'render-blender-shorts.yml';
 const STATUS_CACHE_MS = 12_000;
 const REPO_CACHE_MS = 120_000;
 const LOG_CACHE_MS = 18_000;
 const QUEUED_STALL_WARN_SEC = 120;
+
+export type CloudEngine = 'remotion' | 'blender-shorts';
+export type BlenderMode = 'still' | 'test5s' | 'full';
 
 export interface CloudShardProgress {
   jobId: number;
@@ -54,6 +58,9 @@ export interface CloudExportRun {
   shards: CloudShardProgress[];
   downloadUrl: string | null;
   fileSizeBytes: number;
+  engine?: CloudEngine;
+  blenderMode?: BlenderMode;
+  assetType?: 'mp4' | 'png';
 }
 
 export interface CloudExportStatusResponse {
@@ -137,12 +144,21 @@ interface ParsedProgress {
   errorMessage?: string | null;
 }
 
-export function clearCloudStatusCache(): void {
+export function clearCloudStatusCache(includeRepoMeta = false): void {
   statusCache = null;
+  if (includeRepoMeta) {
+    repoMetaCache = null;
+  }
 }
 
-async function getRepoIsPrivate(owner: string, repoName: string, repoKey: string, token: string): Promise<boolean | undefined> {
-  if (repoMetaCache && repoMetaCache.repo === repoKey && Date.now() - repoMetaCache.at < REPO_CACHE_MS) {
+async function getRepoIsPrivate(
+  owner: string,
+  repoName: string,
+  repoKey: string,
+  token: string,
+  force = false
+): Promise<boolean | undefined> {
+  if (!force && repoMetaCache && repoMetaCache.repo === repoKey && Date.now() - repoMetaCache.at < REPO_CACHE_MS) {
     return repoMetaCache.isPrivate;
   }
   try {
@@ -247,15 +263,19 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
   }
 
   const [owner, repoName] = env.repo.split('/');
-  const [runsRes, isPrivate] = await Promise.all([
+  const [remotionRunsRes, blenderRunsRes, isPrivate] = await Promise.all([
     ghFetch(
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${WORKFLOW_FILE}/runs?per_page=8`,
       env.token
     ),
-    getRepoIsPrivate(owner, repoName, env.repo, env.token),
+    ghFetch(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${BLENDER_WORKFLOW_FILE}/runs?per_page=8`,
+      env.token
+    ),
+    getRepoIsPrivate(owner, repoName, env.repo, env.token, force),
   ]);
 
-  if (runsRes.status === 401 || runsRes.status === 403) {
+  if (remotionRunsRes.status === 401 || remotionRunsRes.status === 403) {
     const data: CloudExportStatusResponse = {
       configured: true,
       repo: env.repo,
@@ -270,7 +290,7 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
     return data;
   }
 
-  if (runsRes.status === 404) {
+  if (remotionRunsRes.status === 404 && blenderRunsRes.status === 404) {
     const data: CloudExportStatusResponse = {
       configured: true,
       repo: env.repo,
@@ -285,28 +305,38 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
     return data;
   }
 
-  if (!runsRes.ok) {
-    throw new Error(`GitHub API error (HTTP ${runsRes.status})`);
+  if (!remotionRunsRes.ok && !blenderRunsRes.ok) {
+    throw new Error(`GitHub API error (HTTP ${remotionRunsRes.status || blenderRunsRes.status})`);
   }
 
-  const runsJson = (await runsRes.json()) as {
-    workflow_runs?: Array<{
-      id: number;
-      name: string;
-      display_title: string;
-      status: string;
-      conclusion: string | null;
-      created_at: string;
-      updated_at: string;
-      html_url: string;
-    }>;
+  type RawWorkflowRun = {
+    id: number;
+    name: string;
+    path?: string;
+    display_title: string;
+    status: string;
+    conclusion: string | null;
+    created_at: string;
+    updated_at: string;
+    html_url: string;
   };
 
-  // Fetch recent releases once to match direct MP4 downloads
-  const releaseByTag = new Map<string, { url: string; size: number }>();
+  const mergedRawRuns: RawWorkflowRun[] = [];
+  if (remotionRunsRes.ok) {
+    const rJson = (await remotionRunsRes.json()) as { workflow_runs?: RawWorkflowRun[] };
+    mergedRawRuns.push(...(rJson.workflow_runs || []));
+  }
+  if (blenderRunsRes.ok) {
+    const bJson = (await blenderRunsRes.json()) as { workflow_runs?: RawWorkflowRun[] };
+    mergedRawRuns.push(...(bJson.workflow_runs || []));
+  }
+  mergedRawRuns.sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+
+  // Fetch recent releases once to match direct MP4 / PNG downloads
+  const releaseByTag = new Map<string, { url: string; size: number; assetType: 'mp4' | 'png' }>();
   try {
     const relRes = await ghFetch(
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/releases?per_page=20`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/releases?per_page=25`,
       env.token
     );
     if (relRes.ok) {
@@ -317,7 +347,12 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
       for (const rel of releases) {
         const mp4 = rel.assets?.find((a) => a.name.toLowerCase().endsWith('.mp4'));
         if (mp4 && mp4.browser_download_url) {
-          releaseByTag.set(rel.tag_name, { url: mp4.browser_download_url, size: mp4.size || 0 });
+          releaseByTag.set(rel.tag_name, { url: mp4.browser_download_url, size: mp4.size || 0, assetType: 'mp4' });
+          continue;
+        }
+        const png = rel.assets?.find((a) => a.name.toLowerCase().endsWith('.png'));
+        if (png && png.browser_download_url) {
+          releaseByTag.set(rel.tag_name, { url: png.browser_download_url, size: png.size || 0, assetType: 'png' });
         }
       }
     }
@@ -326,9 +361,20 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
   }
 
   const nowMs = Date.now();
-  const rawRuns = (runsJson.workflow_runs || []).slice(0, 5);
+  const rawRuns = mergedRawRuns.slice(0, 6);
   const runs: CloudExportRun[] = await Promise.all(
     rawRuns.map(async (r) => {
+      const isBlender =
+        (r.path || '').includes(BLENDER_WORKFLOW_FILE) ||
+        (r.name || '').toLowerCase().includes('blender');
+      const engine: CloudEngine = isBlender ? 'blender-shorts' : 'remotion';
+      let blenderMode: BlenderMode | undefined;
+      if (isBlender) {
+        const dt = (r.display_title || '').toLowerCase();
+        if (dt.includes('test5s')) blenderMode = 'test5s';
+        else if (dt.includes('full')) blenderMode = 'full';
+        else blenderMode = 'still';
+      }
       const jobId = extractJobIdFromTitle(r.display_title || '');
       const createdMs = Date.parse(r.created_at) || nowMs;
       const updatedMs = Date.parse(r.updated_at) || nowMs;
@@ -396,9 +442,11 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
               const partIndex = extractPartIndex(j.name);
 
               // Only inspect logs for active/failed render jobs to stay lightweight & fast
+              const stepLower = activeStep?.name?.toLowerCase() || '';
               const shouldFetchLog =
                 partIndex !== null &&
-                ((j.status === 'in_progress' && activeStep?.name?.toLowerCase().includes('render shard')) ||
+                ((j.status === 'in_progress' &&
+                  (stepLower.includes('render shard') || stepLower.includes('render 3d shard'))) ||
                   (j.status === 'completed' && (j.conclusion === 'failure' || j.conclusion === 'timed_out')));
 
               if (shouldFetchLog) {
@@ -451,9 +499,16 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
       const maxShardEta = renderShards.reduce((mx, s) => Math.max(mx, s.status === 'in_progress' ? s.etaSec : 0), 0);
       const maxQueuedSec = shards.reduce((mx, s) => Math.max(mx, s.queuedSec), 0);
 
+      const rel = jobId ? releaseByTag.get(`cloud-render-${jobId}`) : undefined;
       let stage = 'Queued on GitHub...';
       if (r.status === 'completed') {
-        stage = r.conclusion === 'success' ? 'MP4 ready to download!' : `Stopped (${r.conclusion || 'failed'})`;
+        if (r.conclusion === 'success') {
+          stage = rel?.assetType === 'png' || (isBlender && blenderMode === 'still')
+            ? '3D preview still ready!'
+            : 'MP4 ready to download!';
+        } else {
+          stage = `Stopped (${r.conclusion || 'failed'})`;
+        }
       } else if (inProgressJobs > 0) {
         if (framesTotal > 0) {
           stage = `Rendering ${framesDone}/${framesTotal} frames across ${inProgressJobs} runner${inProgressJobs === 1 ? '' : 's'}...`;
@@ -480,8 +535,11 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
       }
 
       let progressPct = 2;
-      if (r.status === 'completed') {
+      if (r.status === 'completed' && r.conclusion === 'success') {
         progressPct = 100;
+      } else if (r.status === 'completed') {
+        const succeeded = shards.filter((s) => s.status === 'completed' && s.conclusion === 'success').length;
+        progressPct = totalJobs > 0 ? Math.min(99, Math.round((succeeded / totalJobs) * 100)) : 0;
       } else if (framesTotal > 0 && renderShards.length > 0) {
         const doneRenderCount = renderShards.filter((s) => s.status === 'completed').length;
         const avgFramePct =
@@ -495,7 +553,6 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
         progressPct = Math.min(96, Math.max(4, Math.round((completedJobs / totalJobs) * 100)));
       }
 
-      const rel = jobId ? releaseByTag.get(`cloud-render-${jobId}`) : undefined;
       return {
         id: r.id,
         name: r.name,
@@ -524,6 +581,9 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
         shards,
         downloadUrl: rel?.url ?? null,
         fileSizeBytes: rel?.size ?? 0,
+        engine,
+        blenderMode,
+        assetType: rel?.assetType,
       };
     })
   );
@@ -580,23 +640,63 @@ export async function startCloudExportJob(args: {
   config: RubikMosaicConfig;
   bgmUrl?: string;
   parts?: number;
-}): Promise<{ jobId: string; title: string; repo: string; parts: number; actionsUrl: string }> {
+  engine?: CloudEngine;
+  blenderMode?: BlenderMode;
+}): Promise<{ jobId: string; title: string; repo: string; parts: number; engine: CloudEngine; blenderMode?: BlenderMode; actionsUrl: string }> {
   const env = getEnvConfig();
   if (!env.configured) {
     throw new Error(`Cloud Render not configured. Missing: ${env.missing.join(', ')}`);
   }
 
+  const engine: CloudEngine = args.engine === 'blender-shorts' ? 'blender-shorts' : 'remotion';
+  const blenderMode: BlenderMode | undefined =
+    engine === 'blender-shorts'
+      ? args.blenderMode === 'test5s' || args.blenderMode === 'full'
+        ? args.blenderMode
+        : 'still'
+      : undefined;
+  const targetWorkflow = engine === 'blender-shorts' ? BLENDER_WORKFLOW_FILE : WORKFLOW_FILE;
+  const effectiveConfig: RubikMosaicConfig =
+    engine === 'blender-shorts'
+      ? { ...args.config, orientation: 'vertical' }
+      : args.config;
+
   const [owner, repoName] = env.repo.split('/');
-  const isPrivate = await getRepoIsPrivate(owner, repoName, env.repo, env.token);
+  const isPrivate = await getRepoIsPrivate(owner, repoName, env.repo, env.token, true);
   if (isPrivate === true) {
     throw new Error(
-      `Your GitHub repo (${env.repo}) is PRIVATE. GitHub blocks free runners on private repos without billing (jobs stay QUEUED forever). Go to GitHub → Settings → Change visibility → Public, then try again.`
+      `Your GitHub repo (${env.repo}) is PRIVATE. GitHub blocks free runners on private repos without billing. Go to GitHub → Settings → Change visibility → Public, then try again.`
     );
   }
 
+  // Enforce single active cloud render across BOTH workflows so all runner capacity finishes one job first
+  for (const wf of [WORKFLOW_FILE, BLENDER_WORKFLOW_FILE]) {
+    const activeRes = await ghFetch(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${wf}/runs?per_page=10`,
+      env.token
+    );
+    if (activeRes.ok) {
+      const activeJson = (await activeRes.json()) as {
+        workflow_runs?: Array<{ id: number; display_title: string; status: string }>;
+      };
+      const running = (activeJson.workflow_runs || []).find(
+        (r) => r.status === 'queued' || r.status === 'in_progress'
+      );
+      if (running) {
+        throw new Error(
+          `A cloud render is already running (${running.display_title}). Wait for it to finish or cancel it first — only 1 cloud render runs at a time.`
+        );
+      }
+    }
+  }
+
   const jobId = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const parts = Math.max(1, Math.min(10, Math.round(Number(args.parts) || 4)));
-  const title = `Rubik ${args.config.cols}x${args.config.rows} ${args.config.orientation === 'vertical' ? '9:16' : '16:9'} (${jobId})`;
+  const rawParts = Math.max(1, Math.min(10, Math.round(Number(args.parts) || 4)));
+  const parts = engine === 'blender-shorts' && blenderMode === 'still' ? 1 : rawParts;
+  const title =
+    engine === 'blender-shorts'
+      ? `Blender 3D Shorts (${blenderMode}) ${effectiveConfig.cols}x${effectiveConfig.rows} 9:16 (${jobId})`
+      : `Rubik ${effectiveConfig.cols}x${effectiveConfig.rows} ${effectiveConfig.orientation === 'vertical' ? '9:16' : '16:9'} (${jobId})`;
 
   let imageRepoPath: string | undefined;
   const rawImg = args.config.imageUrl || '';
@@ -631,8 +731,8 @@ export async function startCloudExportJob(args: {
     bgmUrl: safeBgm,
     imageRepoPath,
     config: {
-      ...args.config,
-      imageUrl: imageRepoPath ? '' : args.config.imageUrl,
+      ...effectiveConfig,
+      imageUrl: imageRepoPath ? '' : effectiveConfig.imageUrl,
     },
   };
 
@@ -646,18 +746,27 @@ export async function startCloudExportJob(args: {
     message: `cloud-render: queue job ${jobId}`,
   });
 
+  const inputs: Record<string, string> =
+    engine === 'blender-shorts'
+      ? {
+          job_id: jobId,
+          render_mode: blenderMode || 'still',
+          parts: String(parts),
+        }
+      : {
+          job_id: jobId,
+          parts: String(parts),
+        };
+
   const dispatchRes = await ghFetch(
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${targetWorkflow}/dispatches`,
     env.token,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ref: env.branch,
-        inputs: {
-          job_id: jobId,
-          parts: String(parts),
-        },
+        inputs,
       }),
     }
   );
@@ -673,7 +782,9 @@ export async function startCloudExportJob(args: {
     title,
     repo: env.repo,
     parts,
-    actionsUrl: `https://github.com/${env.repo}/actions/workflows/${WORKFLOW_FILE}`,
+    engine,
+    blenderMode,
+    actionsUrl: `https://github.com/${env.repo}/actions/workflows/${targetWorkflow}`,
   };
 }
 
