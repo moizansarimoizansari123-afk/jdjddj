@@ -329,7 +329,7 @@ export const RubikMosaicStudio: React.FC = () => {
       }>;
       downloadUrl: string | null;
       fileSizeBytes: number;
-      engine?: 'remotion' | 'blender-shorts';
+      engine?: 'remotion' | 'blender-shorts' | 'blender-long';
       blenderMode?: 'still' | 'test5s' | 'full';
       assetType?: 'mp4' | 'png';
     }>;
@@ -818,6 +818,53 @@ export const RubikMosaicStudio: React.FC = () => {
     }
   };
 
+  const startBlenderLong = async (blenderMode: 'still' | 'test5s' | 'full') => {
+    if (hasActiveCloudRun) {
+      setCloudOpen(true);
+      setCloudError('A cloud render is already running. Wait for it to finish or click Cancel first.');
+      return;
+    }
+    setCloudOpen(true);
+    setCloudError(null);
+    setCloudNotice(null);
+    setCloudBusy(true);
+    try {
+      const res = await fetch('/api/cloud-export/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'blender-long',
+          blenderMode,
+          bgmUrl,
+          parts: blenderMode === 'still' ? 1 : cloudParts,
+          ...config,
+          orientation: 'landscape',
+        }),
+      });
+      const data = await parseJsonSafe<{
+        jobId: string;
+        repo: string;
+        parts: number;
+        actionsUrl: string;
+      }>(res, 'Could not start Blender 3D Long render');
+      const modeLabel =
+        blenderMode === 'still'
+          ? '16:9 POV 3D Still (1 runner)'
+          : blenderMode === 'test5s'
+            ? `16:9 POV 3D Test (${data.parts}× runners)`
+            : `Full 16:9 POV 3D Long (${data.parts}× runners)`;
+      setCloudNotice(`Blender Cycles ${modeLabel} queued on GitHub. You can close your laptop now!`);
+      window.setTimeout(() => {
+        if (mountedRef.current) void refreshCloudStatus(true);
+      }, 3500);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Could not start Blender 3D Long render');
+      void refreshCloudStatus(true);
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
   const cancelCloudRun = async (runId: number) => {
     setCloudError(null);
     try {
@@ -1085,6 +1132,47 @@ export const RubikMosaicStudio: React.FC = () => {
             </div>
           </div>
 
+          {/* Blender Cycles 3D Long Video (16:9 POV with realistic male hands) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/25">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <Monitor className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span className="font-semibold text-emerald-100">Blender 3D Long (16:9 POV)</span>
+              <span className="text-[10.5px] text-emerald-200/80">
+                Drop hook, left pile, real male hands, tight seamless frame &amp; 10s hold
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={cloudBusy || hasActiveCloudRun}
+                onClick={() => void startBlenderLong('still')}
+                title="Render 1 ultra-realistic 16:9 POV preview with male hand placing cube (~1–2 min)"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-[11px] cursor-pointer"
+              >
+                <Monitor className="w-3 h-3" />
+                3D Still
+              </button>
+              <button
+                type="button"
+                disabled={cloudBusy || hasActiveCloudRun}
+                onClick={() => void startBlenderLong('test5s')}
+                title="Render a fast 6s 16:9 POV test: drop hook, gather left, male hand & centered reveal"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-100 border border-emerald-400/35 font-semibold text-[11px] cursor-pointer"
+              >
+                6s 3D Test
+              </button>
+              <button
+                type="button"
+                disabled={cloudBusy || hasActiveCloudRun}
+                onClick={() => void startBlenderLong('full')}
+                title="Render full 16:9 POV Blender 3D Long MP4 with real male hands & 10s end hold"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-100 border border-emerald-400/35 font-semibold text-[11px] cursor-pointer"
+              >
+                Full 3D Long
+              </button>
+            </div>
+          </div>
+
           {cloudNotice && (
             <div className="text-emerald-300 text-[11.5px] font-medium">{cloudNotice}</div>
           )}
@@ -1123,9 +1211,15 @@ export const RubikMosaicStudio: React.FC = () => {
                                 : 'queued'
                               : run.conclusion || run.status}
                         </span>
-                        {run.engine === 'blender-shorts' && (
-                          <span className="text-[10px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 shrink-0">
-                            Blender 3D
+                        {(run.engine === 'blender-shorts' || run.engine === 'blender-long') && (
+                          <span
+                            className={`text-[10px] font-mono font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                              run.engine === 'blender-long'
+                                ? 'bg-emerald-500/20 text-emerald-200'
+                                : 'bg-amber-500/20 text-amber-200'
+                            }`}
+                          >
+                            {run.engine === 'blender-long' ? 'Blender 3D Long' : 'Blender 3D'}
                           </span>
                         )}
                         <span className="text-zinc-100 truncate font-semibold">{run.displayTitle}</span>

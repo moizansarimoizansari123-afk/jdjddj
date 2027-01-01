@@ -8,7 +8,7 @@ const REPO_CACHE_MS = 120_000;
 const LOG_CACHE_MS = 18_000;
 const QUEUED_STALL_WARN_SEC = 120;
 
-export type CloudEngine = 'remotion' | 'blender-shorts';
+export type CloudEngine = 'remotion' | 'blender-shorts' | 'blender-long';
 export type BlenderMode = 'still' | 'test5s' | 'full';
 
 export interface CloudShardProgress {
@@ -367,7 +367,12 @@ export async function getCloudExportStatus(force = false): Promise<CloudExportSt
       const isBlender =
         (r.path || '').includes(BLENDER_WORKFLOW_FILE) ||
         (r.name || '').toLowerCase().includes('blender');
-      const engine: CloudEngine = isBlender ? 'blender-shorts' : 'remotion';
+      const isLongTitle = (r.display_title || '').includes('16:9');
+      const engine: CloudEngine = isBlender
+        ? isLongTitle
+          ? 'blender-long'
+          : 'blender-shorts'
+        : 'remotion';
       let blenderMode: BlenderMode | undefined;
       if (isBlender) {
         const dt = (r.display_title || '').toLowerCase();
@@ -648,18 +653,23 @@ export async function startCloudExportJob(args: {
     throw new Error(`Cloud Render not configured. Missing: ${env.missing.join(', ')}`);
   }
 
-  const engine: CloudEngine = args.engine === 'blender-shorts' ? 'blender-shorts' : 'remotion';
-  const blenderMode: BlenderMode | undefined =
-    engine === 'blender-shorts'
-      ? args.blenderMode === 'test5s' || args.blenderMode === 'full'
-        ? args.blenderMode
-        : 'still'
-      : undefined;
-  const targetWorkflow = engine === 'blender-shorts' ? BLENDER_WORKFLOW_FILE : WORKFLOW_FILE;
-  const effectiveConfig: RubikMosaicConfig =
-    engine === 'blender-shorts'
-      ? { ...args.config, orientation: 'vertical' }
-      : args.config;
+  const engine: CloudEngine =
+    args.engine === 'blender-long'
+      ? 'blender-long'
+      : args.engine === 'blender-shorts'
+        ? 'blender-shorts'
+        : 'remotion';
+  const isBlender = engine === 'blender-shorts' || engine === 'blender-long';
+  const blenderAspect = engine === 'blender-long' ? '16:9' : '9:16';
+  const blenderMode: BlenderMode | undefined = isBlender
+    ? args.blenderMode === 'test5s' || args.blenderMode === 'full'
+      ? args.blenderMode
+      : 'still'
+    : undefined;
+  const targetWorkflow = isBlender ? BLENDER_WORKFLOW_FILE : WORKFLOW_FILE;
+  const effectiveConfig: RubikMosaicConfig = isBlender
+    ? { ...args.config, orientation: engine === 'blender-long' ? 'landscape' : 'vertical' }
+    : args.config;
 
   const [owner, repoName] = env.repo.split('/');
   const isPrivate = await getRepoIsPrivate(owner, repoName, env.repo, env.token, true);
@@ -692,11 +702,10 @@ export async function startCloudExportJob(args: {
 
   const jobId = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const rawParts = Math.max(1, Math.min(10, Math.round(Number(args.parts) || 4)));
-  const parts = engine === 'blender-shorts' && blenderMode === 'still' ? 1 : rawParts;
-  const title =
-    engine === 'blender-shorts'
-      ? `Blender 3D Shorts (${blenderMode}) ${effectiveConfig.cols}x${effectiveConfig.rows} 9:16 (${jobId})`
-      : `Rubik ${effectiveConfig.cols}x${effectiveConfig.rows} ${effectiveConfig.orientation === 'vertical' ? '9:16' : '16:9'} (${jobId})`;
+  const parts = isBlender && blenderMode === 'still' ? 1 : rawParts;
+  const title = isBlender
+    ? `Blender 3D ${engine === 'blender-long' ? 'Long' : 'Shorts'} (${blenderMode}) ${effectiveConfig.cols}x${effectiveConfig.rows} ${blenderAspect} (${jobId})`
+    : `Rubik ${effectiveConfig.cols}x${effectiveConfig.rows} ${effectiveConfig.orientation === 'vertical' ? '9:16' : '16:9'} (${jobId})`;
 
   let imageRepoPath: string | undefined;
   const rawImg = args.config.imageUrl || '';
@@ -746,17 +755,17 @@ export async function startCloudExportJob(args: {
     message: `cloud-render: queue job ${jobId}`,
   });
 
-  const inputs: Record<string, string> =
-    engine === 'blender-shorts'
-      ? {
-          job_id: jobId,
-          render_mode: blenderMode || 'still',
-          parts: String(parts),
-        }
-      : {
-          job_id: jobId,
-          parts: String(parts),
-        };
+  const inputs: Record<string, string> = isBlender
+    ? {
+        job_id: jobId,
+        render_mode: blenderMode || 'still',
+        parts: String(parts),
+        aspect_ratio: blenderAspect,
+      }
+    : {
+        job_id: jobId,
+        parts: String(parts),
+      };
 
   const dispatchRes = await ghFetch(
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${targetWorkflow}/dispatches`,

@@ -1,5 +1,5 @@
-name: Render Blender 3D Shorts (9:16)
-run-name: "Blender 3D Shorts (${{ inputs.render_mode }} · ${{ inputs.job_id }})"
+name: Render Blender 3D (9:16 Shorts & 16:9 Long)
+run-name: "Blender 3D (${{ inputs.aspect_ratio || '9:16' }} · ${{ inputs.render_mode }} · ${{ inputs.job_id }})"
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       render_mode:
-        description: 'still (1 hero 3D PNG), test5s (5s clip), or full (full 9:16 Shorts)'
+        description: 'still (1 hero 3D PNG), test5s (short test clip), or full (full 3D video)'
         required: false
         default: 'still'
         type: string
@@ -17,6 +17,11 @@ on:
         description: 'Parallel runners for animation (1-10)'
         required: false
         default: '4'
+        type: string
+      aspect_ratio:
+        description: '9:16 (Shorts) or 16:9 (Long POV with male hands)'
+        required: false
+        default: '9:16'
         type: string
 
 permissions:
@@ -33,6 +38,8 @@ jobs:
       total_frames: ${{ steps.meta.outputs.total_frames }}
       fps: ${{ steps.meta.outputs.fps }}
       outro_start_sec: ${{ steps.meta.outputs.outro_start_sec }}
+      enable_outro_overlay: ${{ steps.meta.outputs.enable_outro_overlay }}
+      aspect_ratio: ${{ steps.meta.outputs.aspect_ratio }}
       effective_parts: ${{ steps.meta.outputs.effective_parts }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
@@ -56,6 +63,7 @@ jobs:
           INPUT_JOB_ID: ${{ inputs.job_id }}
           INPUT_MODE: ${{ inputs.render_mode }}
           INPUT_PARTS: ${{ inputs.parts }}
+          INPUT_ASPECT: ${{ inputs.aspect_ratio || '9:16' }}
         run: |
           CONFIG_PATH="cloud-jobs/${INPUT_JOB_ID}/config.json"
           if [ ! -f "$CONFIG_PATH" ]; then
@@ -66,6 +74,7 @@ jobs:
             --mode prepare \
             --config "$CONFIG_PATH" \
             --blender-mode "$INPUT_MODE" \
+            --aspect "$INPUT_ASPECT" \
             --out "blender_out" | tail -n 1)
           echo "PREP=$INFO"
           bun -e "
@@ -77,10 +86,12 @@ jobs:
             const effectiveParts = mode === 'still' ? 1 : Math.max(1, Math.min(reqParts, Math.ceil(totalFrames / 12)));
             const matrix = Array.from({ length: effectiveParts }, (_, i) => i);
             const scene = JSON.parse(fs.readFileSync(info.scenePath, 'utf8'));
-            const title = (scene.title || 'Rubik 3D Shorts').replace(/[\r\n]+/g, ' ').slice(0, 80);
+            const title = (scene.title || 'Rubik 3D').replace(/[\r\n]+/g, ' ').slice(0, 80);
             const out = process.env.GITHUB_OUTPUT;
             fs.appendFileSync(out, 'job_id=' + process.env.INPUT_JOB_ID + '\n');
             fs.appendFileSync(out, 'render_mode=' + mode + '\n');
+            fs.appendFileSync(out, 'aspect_ratio=' + (info.aspect || '9:16') + '\n');
+            fs.appendFileSync(out, 'enable_outro_overlay=' + (info.enableOutroOverlay ? 'true' : 'false') + '\n');
             fs.appendFileSync(out, 'title=' + title + '\n');
             fs.appendFileSync(out, 'total_frames=' + totalFrames + '\n');
             fs.appendFileSync(out, 'fps=' + info.fps + '\n');
@@ -243,6 +254,8 @@ jobs:
         env:
           JOB_ID: ${{ needs.prepare.outputs.job_id }}
           OUTRO_START: ${{ needs.prepare.outputs.outro_start_sec }}
+          ENABLE_OVERLAY: ${{ needs.prepare.outputs.enable_outro_overlay }}
+          ASPECT_RATIO: ${{ needs.prepare.outputs.aspect_ratio }}
           GH_TOKEN: ${{ github.token }}
           TITLE: ${{ needs.prepare.outputs.title }}
         run: |
@@ -260,13 +273,8 @@ jobs:
           ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i out/parts.txt -c copy out/raw_video.mp4
 
           SCENE_JSON="$PWD/dl/blender-scene-${JOB_ID}/blender_scene.json"
-          OVERLAY="$PWD/dl/blender-scene-${JOB_ID}/outro_overlay.png"
           if [ ! -f "$SCENE_JSON" ]; then
             echo "Missing scene JSON: $SCENE_JSON" >&2
-            exit 1
-          fi
-          if [ ! -f "$OVERLAY" ]; then
-            echo "Missing outro overlay PNG: $OVERLAY" >&2
             exit 1
           fi
 
@@ -276,18 +284,29 @@ jobs:
             --out out/master_audio.m4a
 
           FINAL="out/rubik-3d-${JOB_ID}.mp4"
+          OVERLAY="$PWD/dl/blender-scene-${JOB_ID}/outro_overlay.png"
 
-          ffmpeg -y -hide_banner -loglevel error \
-            -i out/raw_video.mp4 \
-            -loop 1 -i "$OVERLAY" \
-            -i out/master_audio.m4a \
-            -filter_complex "[1:v]format=rgba,fade=t=in:st=${OUTRO_START}:d=0.6:alpha=1[ovr];[0:v][ovr]overlay=0:0:enable='gte(t,${OUTRO_START})'[vout]" \
-            -map "[vout]" -map 2:a \
-            -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p \
-            -c:a copy -shortest -movflags +faststart \
-            "$FINAL"
+          if [ "$ENABLE_OVERLAY" = "true" ] && [ -f "$OVERLAY" ]; then
+            ffmpeg -y -hide_banner -loglevel error \
+              -i out/raw_video.mp4 \
+              -loop 1 -i "$OVERLAY" \
+              -i out/master_audio.m4a \
+              -filter_complex "[1:v]format=rgba,fade=t=in:st=${OUTRO_START}:d=0.6:alpha=1[ovr];[0:v][ovr]overlay=0:0:enable='gte(t,${OUTRO_START})'[vout]" \
+              -map "[vout]" -map 2:a \
+              -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p \
+              -c:a copy -shortest -movflags +faststart \
+              "$FINAL"
+          else
+            ffmpeg -y -hide_banner -loglevel error \
+              -i out/raw_video.mp4 \
+              -i out/master_audio.m4a \
+              -map 0:v -map 1:a \
+              -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p \
+              -c:a copy -shortest -movflags +faststart \
+              "$FINAL"
+          fi
 
           TAG="cloud-render-${JOB_ID}"
           gh release create "$TAG" "$FINAL" \
-            --title "3D Shorts: ${TITLE}" \
-            --notes "Real Blender Cycles 3D 9:16 Shorts MP4 with Alone BGM & SFX (Job ID: ${JOB_ID})."
+            --title "3D ${ASPECT_RATIO}: ${TITLE}" \
+            --notes "Real Blender Cycles 3D ${ASPECT_RATIO} MP4 with Alone BGM & SFX (Job ID: ${JOB_ID})."
