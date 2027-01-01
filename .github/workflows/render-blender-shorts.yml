@@ -247,16 +247,34 @@ jobs:
           TITLE: ${{ needs.prepare.outputs.title }}
         run: |
           mkdir -p out
-          find dl -name "part_*.mp4" | sort | awk '{print "file \x27" $0 "\x27"}' > out/parts.txt
+          # Write ABSOLUTE paths so FFmpeg concat (relative to out/parts.txt) finds every shard
+          find "$PWD/dl" -type f -name "part_*.mp4" | awk -F/ '{print $NF "\t" $0}' | sort -k1,1 | cut -f2- | while IFS= read -r f; do
+            printf "file '%s'\n" "$f"
+          done > out/parts.txt
           cat out/parts.txt
+          if [ ! -s out/parts.txt ]; then
+            echo "No rendered part_*.mp4 files found under dl/" >&2
+            exit 1
+          fi
+
           ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i out/parts.txt -c copy out/raw_video.mp4
+
+          SCENE_JSON="$PWD/dl/blender-scene-${JOB_ID}/blender_scene.json"
+          OVERLAY="$PWD/dl/blender-scene-${JOB_ID}/outro_overlay.png"
+          if [ ! -f "$SCENE_JSON" ]; then
+            echo "Missing scene JSON: $SCENE_JSON" >&2
+            exit 1
+          fi
+          if [ ! -f "$OVERLAY" ]; then
+            echo "Missing outro overlay PNG: $OVERLAY" >&2
+            exit 1
+          fi
 
           bunx tsx blender/prepare_blender_job.ts \
             --mode audio \
-            --scene "dl/blender-scene-${JOB_ID}/blender_scene.json" \
+            --scene "$SCENE_JSON" \
             --out out/master_audio.m4a
 
-          OVERLAY="dl/blender-scene-${JOB_ID}/outro_overlay.png"
           FINAL="out/rubik-3d-${JOB_ID}.mp4"
 
           ffmpeg -y -hide_banner -loglevel error \
