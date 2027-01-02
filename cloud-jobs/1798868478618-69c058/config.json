@@ -1,0 +1,30 @@
+{
+  "jobId": "1798868478618-69c058",
+  "title": "Blender 3D Long (full) 10x10 16:9 (1798868478618-69c058)",
+  "createdAt": "2027-01-02T05:41:18.619Z",
+  "bgmUrl": "/assets/aistudio/__Melodic_Lofi_Chill__Music_For_Videos__-_Alone_by_Alex_Productions____67abcecf.mp3",
+  "config": {
+    "imageUrl": "/assets/battle/messi_user.jpg",
+    "imageLabel": "Messi #10",
+    "cols": 10,
+    "rows": 10,
+    "cubeDim": 6,
+    "scrambleSeed": 583917,
+    "theme": "black-marble",
+    "showGridNumbers": true,
+    "showNotationHud": false,
+    "lighting": "warm-studio",
+    "frameThickness": 30,
+    "cubeGap": 7,
+    "solvePace": "natural",
+    "quantizeMode": "dither",
+    "darkMapping": "black",
+    "contrast": 1.14,
+    "imageZoom": 1,
+    "cameraTracking": false,
+    "exportQuality": "1080p",
+    "musicVolume": 0.22,
+    "durationSec": 499,
+    "orientation": "landscape"
+  }
+}
