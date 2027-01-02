@@ -1102,13 +1102,78 @@ export interface RubikSchedule {
   cubes: RubikCubeTiming[];
 }
 
+/**
+ * Exact pacing parity with Blender 3D 9:16 Shorts (`blender/prepare_blender_job.ts`).
+ * Frame is already assembled at 0:00 and solved cubes snap straight in (Outer -> Inner -> Center).
+ */
+export const RUBIK_SHORTS_TIMING = {
+  introEndSec: 0.25,
+  solveDurationSec: 20.5,
+  finalSuspenseSec: 0.35,
+  outroPullbackSec: 0.35,
+  outroHoldSec: 5.4,
+} as const;
+
 export function buildRubikSchedule(
   solveOrder: ReadonlyArray<number>,
   pileToSlot: ReadonlyArray<number>,
   solvePace: RubikSolvePace,
   seed: number,
-  moveCounts?: ReadonlyArray<number>
+  moveCounts?: ReadonlyArray<number>,
+  orientation?: RubikOrientation
 ): RubikSchedule {
+  if (orientation === 'vertical') {
+    const count = solveOrder.length;
+    const leadInSec = RUBIK_SHORTS_TIMING.introEndSec;
+    const slotToPile = new Array<number>(pileToSlot.length);
+    pileToSlot.forEach((frameSlot, pileSlot) => {
+      slotToPile[frameSlot] = pileSlot;
+    });
+
+    const step = count > 1 ? RUBIK_SHORTS_TIMING.solveDurationSec / count : 0.28;
+    const snapDur = Math.max(0.24, Math.min(0.42, step * 1.55));
+    const cubes: RubikCubeTiming[] = [];
+    let cursor = leadInSec;
+
+    for (let i = 0; i < count; i++) {
+      const slotIndex = solveOrder[i];
+      const pileSlotIndex = slotToPile[slotIndex] ?? slotIndex;
+      const isFinal = i === count - 1;
+      const startSec = cursor + (isFinal ? RUBIK_SHORTS_TIMING.finalSuspenseSec : 0);
+      const dropDur = isFinal ? Math.max(0.46, snapDur * 1.4) : snapDur;
+      const placeEndSec = startSec + dropDur * 0.78;
+      const endSec = startSec + dropDur;
+
+      cubes.push({
+        orderIndex: i,
+        slotIndex,
+        pileSlotIndex,
+        startSec,
+        liftEndSec: startSec,
+        moveSegments: [],
+        solveEndSec: startSec,
+        verifyEndSec: startSec,
+        placeEndSec,
+        endSec,
+      });
+
+      cursor = startSec + step;
+    }
+
+    const faceCompleteSec = cubes.length > 0 ? cubes[cubes.length - 1].endSec : leadInSec;
+    const totalDurationSec = Math.ceil(
+      faceCompleteSec + RUBIK_SHORTS_TIMING.outroPullbackSec + RUBIK_SHORTS_TIMING.outroHoldSec
+    );
+
+    return {
+      leadInSec,
+      faceCompleteSec,
+      totalDurationSec,
+      avgSecPerCube: count > 0 ? (faceCompleteSec - leadInSec) / count : step,
+      cubes,
+    };
+  }
+
   const preset = RUBIK_PACE_OPTIONS.find((p) => p.id === solvePace) ?? RUBIK_PACE_OPTIONS[1];
   const leadInSec: number = RUBIK_HOOK_TIMING.solveStartSec;
   const rng = createSeededRng(seed ^ 0x517cc1b7);
@@ -1212,13 +1277,14 @@ export function getAutoRubikDurationSec(
   cols: number,
   rows: number,
   solvePace: RubikSolvePace,
-  scrambleSeed = 583917
+  scrambleSeed = 583917,
+  orientation?: RubikOrientation
 ): number {
   const safeCols = Math.max(2, Math.min(20, Math.round(cols)));
   const safeRows = Math.max(2, Math.min(20, Math.round(rows)));
-  const order = computeMosaicSolveOrder(safeCols, safeRows, scrambleSeed);
+  const order = computeMosaicSolveOrder(safeCols, safeRows, scrambleSeed, undefined, orientation);
   const pileToSlot = computePileToSlotMapping(safeCols * safeRows, scrambleSeed);
-  const sched = buildRubikSchedule(order, pileToSlot, solvePace, scrambleSeed);
+  const sched = buildRubikSchedule(order, pileToSlot, solvePace, scrambleSeed, undefined, orientation);
   return sched.totalDurationSec;
 }
 
@@ -1243,6 +1309,6 @@ export const DEFAULT_RUBIK_CONFIG: RubikMosaicConfig = {
   cameraTracking: false,
   exportQuality: '1080p',
   musicVolume: 0.22,
-  durationSec: getAutoRubikDurationSec(10, 10, 'natural', 583917),
+  durationSec: getAutoRubikDurationSec(10, 10, 'natural', 583917, 'landscape'),
   orientation: 'landscape',
 };

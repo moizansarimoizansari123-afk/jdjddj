@@ -1000,13 +1000,16 @@ function normalizeRubikConfig(params: ExportJobParams): RubikMosaicConfig {
     musicVolume: Number.isFinite(Number(params.musicVolume))
       ? Math.max(0, Math.min(1, Number(params.musicVolume)))
       : DEFAULT_RUBIK_CONFIG.musicVolume,
-    durationSec: Math.max(
-      4,
-      Math.min(
-        3600,
-        Number(params.durationSec) || getAutoRubikDurationSec(cols, rows, solvePace, scrambleSeed)
-      )
-    ),
+    durationSec: (() => {
+      const orient = params.orientation === 'vertical' ? 'vertical' : 'landscape';
+      return Math.max(
+        4,
+        Math.min(
+          3600,
+          Number(params.durationSec) || getAutoRubikDurationSec(cols, rows, solvePace, scrambleSeed, orient)
+        )
+      );
+    })(),
     orientation: params.orientation === 'vertical' ? 'vertical' : 'landscape',
   };
 }

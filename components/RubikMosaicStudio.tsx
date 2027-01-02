@@ -155,7 +155,13 @@ function loadSavedConfig(): RubikMosaicConfig {
         typeof parsed.musicVolume === 'number' && Number.isFinite(parsed.musicVolume)
           ? Math.max(0, Math.min(1, parsed.musicVolume))
           : DEFAULT_RUBIK_CONFIG.musicVolume,
-      durationSec: getAutoRubikDurationSec(cols, rows, solvePace, scrambleSeed),
+      durationSec: getAutoRubikDurationSec(
+        cols,
+        rows,
+        solvePace,
+        scrambleSeed,
+        parsed.orientation === 'vertical' ? 'vertical' : 'landscape'
+      ),
       orientation: parsed.orientation === 'vertical' ? 'vertical' : 'landscape',
     };
   } catch {
@@ -944,14 +950,38 @@ export const RubikMosaicStudio: React.FC = () => {
     Boolean(url && /^https:\/\//i.test(url));
 
   const applyGrid = (cols: number, rows: number) => {
-    const durationSec = getAutoRubikDurationSec(cols, rows, config.solvePace, config.scrambleSeed);
+    const durationSec = getAutoRubikDurationSec(
+      cols,
+      rows,
+      config.solvePace,
+      config.scrambleSeed,
+      config.orientation
+    );
     updateConfig({ cols, rows, durationSec });
     playerRef.current?.seekTo(0);
   };
 
   const applyPace = (solvePace: RubikSolvePace) => {
-    const durationSec = getAutoRubikDurationSec(config.cols, config.rows, solvePace, config.scrambleSeed);
+    const durationSec = getAutoRubikDurationSec(
+      config.cols,
+      config.rows,
+      solvePace,
+      config.scrambleSeed,
+      config.orientation
+    );
     updateConfig({ solvePace, durationSec });
+  };
+
+  const applyOrientation = (orientation: RubikOrientation) => {
+    const durationSec = getAutoRubikDurationSec(
+      config.cols,
+      config.rows,
+      config.solvePace,
+      config.scrambleSeed,
+      orientation
+    );
+    updateConfig({ orientation, durationSec });
+    playerRef.current?.seekTo(0);
   };
 
   return (
@@ -986,7 +1016,9 @@ export const RubikMosaicStudio: React.FC = () => {
               Rubik&apos;s Mosaic Video Studio
             </div>
             <div className="text-[10.5px] text-zinc-400 font-mono truncate tabular-nums">
-              {totalCubes} Cubes · {totalStickers} Stickers · ~{activePace.targetCubeSec.toFixed(1)}s/cube · {formatClock(config.durationSec)}
+              {totalCubes} Cubes · {totalStickers} Stickers ·{' '}
+              {isVertical ? 'Spiral Snap-In' : `~${activePace.targetCubeSec.toFixed(1)}s/cube`} ·{' '}
+              {formatClock(config.durationSec)}
             </div>
           </div>
         </div>
@@ -1017,7 +1049,7 @@ export const RubikMosaicStudio: React.FC = () => {
             <button
               type="button"
               title="Landscape 16:9"
-              onClick={() => updateConfig({ orientation: 'landscape' })}
+              onClick={() => applyOrientation('landscape')}
               className={`px-2 py-1 rounded-md flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
                 !isVertical ? 'bg-[#d9924c] text-zinc-950' : 'text-zinc-400 hover:text-white'
               }`}
@@ -1028,7 +1060,7 @@ export const RubikMosaicStudio: React.FC = () => {
             <button
               type="button"
               title="Shorts 9:16"
-              onClick={() => updateConfig({ orientation: 'vertical' })}
+              onClick={() => applyOrientation('vertical')}
               className={`px-2 py-1 rounded-md flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
                 isVertical ? 'bg-[#d9924c] text-zinc-950' : 'text-zinc-400 hover:text-white'
               }`}
@@ -1771,30 +1803,38 @@ export const RubikMosaicStudio: React.FC = () => {
               </div>
             </div>
 
-            {/* ALGORITHMIC SOLVE PACE */}
+            {/* ALGORITHMIC SOLVE PACE / SHORTS SPIRAL INFO */}
             <div className="space-y-2.5 pt-3 border-t border-white/10">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-white">Auto-Solve Pace</span>
+                <span className="font-semibold text-white">
+                  {isVertical ? 'Shorts Spiral Reveal' : 'Auto-Solve Pace'}
+                </span>
                 <span className="font-mono text-zinc-400 tabular-nums">
                   {formatClock(config.durationSec)} total
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {RUBIK_PACE_OPTIONS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => applyPace(p.id)}
-                    className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
-                      config.solvePace === p.id
-                        ? 'bg-white text-zinc-950 border-white'
-                        : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
-                    }`}
-                  >
-                    {p.shortLabel}
-                  </button>
-                ))}
-              </div>
+              {isVertical ? (
+                <div className="px-2.5 py-2 rounded-lg bg-[#0d1015] border border-white/10 text-[11px] text-zinc-300 leading-relaxed">
+                  Fast solved-cube snap-in · Outer Ring → Inner Ring → Center Face Cube last (matches 3D Shorts).
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-1.5">
+                  {RUBIK_PACE_OPTIONS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => applyPace(p.id)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                        config.solvePace === p.id
+                          ? 'bg-white text-zinc-950 border-white'
+                          : 'bg-[#0d1015] text-zinc-400 border-white/10 hover:text-white'
+                      }`}
+                    >
+                      {p.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* THEME, LIGHTING & DEEP FRAME */}
@@ -1960,7 +2000,8 @@ export const RubikMosaicStudio: React.FC = () => {
                         config.cols,
                         config.rows,
                         config.solvePace,
-                        nextSeed
+                        nextSeed,
+                        config.orientation
                       ),
                     });
                     playerRef.current?.seekTo(0);

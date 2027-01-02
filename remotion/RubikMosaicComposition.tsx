@@ -17,6 +17,7 @@ import {
   RUBIK_ASSETS,
   RUBIK_HOOK_TIMING,
   RUBIK_LIGHTING_OPTIONS,
+  RUBIK_SHORTS_TIMING,
   buildRubikCubePlan,
   buildRubikSchedule,
   computeMosaicSolveOrder,
@@ -261,7 +262,8 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
   const { fps } = useVideoConfig();
   const timeSec = frame / Math.max(1, fps);
 
-  const isMarble = theme !== 'warm-oak';
+  const isVerticalShorts = orientation === 'vertical';
+  const isMarble = isVerticalShorts || theme !== 'warm-oak';
   const dim: RubikCubeDim = cubeDim === 3 ? 3 : 6;
   const safeCols = Math.max(2, Math.min(20, Math.round(cols)));
   const safeRows = Math.max(2, Math.min(20, Math.round(rows)));
@@ -288,14 +290,8 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
   // Asset URLs
   const bgSrc = useMemo(
     () =>
-      resolveMediaSrc(
-        isMarble
-          ? RUBIK_ASSETS.marbleBg
-          : orientation === 'vertical'
-            ? RUBIK_ASSETS.woodBgVertical
-            : RUBIK_ASSETS.woodBgLandscape
-      ),
-    [isMarble, orientation]
+      resolveMediaSrc(isMarble ? RUBIK_ASSETS.marbleBg : RUBIK_ASSETS.woodBgLandscape),
+    [isMarble]
   );
   const oakRailHSrc = useMemo(() => resolveMediaSrc(RUBIK_ASSETS.oakRailH), []);
   const oakRailVSrc = useMemo(() => resolveMediaSrc(RUBIK_ASSETS.oakRailV), []);
@@ -350,7 +346,14 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
       return buildRubikCubePlan(slotIdx, r, c, stickers, dim, scrambleSeed, darkMapping);
     });
     const moveCounts = plans.map((p) => p.solveMoves.length);
-    const schedule = buildRubikSchedule(solveOrder, pileToSlot, solvePace, scrambleSeed, moveCounts);
+    const schedule = buildRubikSchedule(
+      solveOrder,
+      pileToSlot,
+      solvePace,
+      scrambleSeed,
+      moveCounts,
+      orientation
+    );
 
     return { cubeStickers, colorCounts, solveOrder, pileToSlot, plans, schedule };
   }, [
@@ -442,12 +445,13 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     return items;
   }, [scrambleSeed, totalCubes, safeCols, safeRows, cubeSize, pileGap, pileRect.x, pileRect.y, canvasW, canvasH]);
 
-  const isIntroScatterActive = timeSec < RUBIK_HOOK_TIMING.gatherEndSec + 0.04;
+  const isIntroScatterActive = !isVerticalShorts && timeSec < RUBIK_HOOK_TIMING.gatherEndSec + 0.04;
 
   // Determine active cube & placed set
   const animState = useMemo(() => {
     const completedSlots = new Set<number>();
     const pickedPileSlots = new Set<number>();
+    const activeSnaps: Array<(typeof schedule.cubes)[number]> = [];
     let activeTiming: (typeof schedule.cubes)[number] | null = null;
 
     for (let i = 0; i < schedule.cubes.length; i++) {
@@ -457,20 +461,18 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
         pickedPileSlots.add(ct.pileSlotIndex);
       } else if (timeSec >= ct.startSec && timeSec < ct.endSec) {
         activeTiming = ct;
+        activeSnaps.push(ct);
         pickedPileSlots.add(ct.pileSlotIndex);
       }
     }
 
-    return { completedSlots, pickedPileSlots, activeTiming };
+    return { completedSlots, pickedPileSlots, activeTiming, activeSnaps };
   }, [schedule, timeSec]);
 
   // Active hero cube: DEAD-STRAIGHT (NO tilt, NO 360° spin!) at all phases!
-  //   1. lift: lifts straight off left pile to center hero stage, scales up cleanly
-  //   2. solve: stays dead-straight & executes ultra-realistic 3D slice turns!
-  //   3. verify: brief calm crisp reveal of exact solved 6×6 (or 3×3) face
-  //   4. place: glides smoothly across marble into its white slot inside raised frame
-  //   5. settle: drops flush below the tall raised frame borders!
+  // Skipped on 9:16 Shorts where already-solved cubes snap straight into the frame.
   const activeHero = useMemo(() => {
+    if (isVerticalShorts) return null;
     const ct = animState.activeTiming;
     if (!ct) return null;
     const plan = plans[ct.slotIndex];
@@ -485,8 +487,8 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     const destX = frameInner.x + plan.col * cubeSize + cubeSize * 0.5;
     const destY = frameInner.y + plan.row * cubeSize + cubeSize * 0.5;
 
-    // Large ultra-crisp hero size between left pile & right frame
-    const maxStageSize = orientation === 'vertical' ? 148 : 162;
+    // Large ultra-crisp hero size between left pile & right frame (16:9 Long only)
+    const maxStageSize = 162;
     const heroScale = Math.max(1.85, Math.min(3.5, maxStageSize / Math.max(1, cubeSize)));
 
     let x = startX;
@@ -571,7 +573,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
       activeMoveProgress,
       currentMoveIdx,
     };
-  }, [animState.activeTiming, plans, safeCols, pileRect, cubeSize, pileGap, frameInner, orientation, stageCenter, timeSec]);
+  }, [isVerticalShorts, animState.activeTiming, plans, safeCols, pileRect, cubeSize, pileGap, frameInner, orientation, stageCenter, timeSec]);
 
   // Canvas refs
   const introCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -830,8 +832,9 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     isMarble,
   ]);
 
-  // 2. Draw LEFT waiting straight 6×6 (or 3×3) cubes cleanly separated with subtle gap!
+  // 2. Draw LEFT waiting straight 6×6 (or 3×3) cubes cleanly separated with subtle gap! (16:9 only)
   useEffect(() => {
+    if (isVerticalShorts) return;
     const canvas = leftCanvasRef.current;
     if (!canvas) return;
     const pad = 20;
@@ -902,11 +905,13 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     quantizeMode,
     darkMapping,
     theme,
+    isVerticalShorts,
     isMarble,
     loadedArt,
   ]);
 
-  // 3. Draw RIGHT placed solved 6×6 (or 3×3) cubes seated deep inside raised frame!
+  // 3. Draw placed solved 6×6 (or 3×3) cubes seated deep inside raised frame!
+  // On 9:16 Shorts, also animate airborne solved cubes snapping one-by-one into place (Outer -> Inner -> Center).
   useEffect(() => {
     const canvas = rightPlacedCanvasRef.current;
     if (!canvas) return;
@@ -915,9 +920,13 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     if (canvas.width !== W) canvas.width = W;
     if (canvas.height !== H) canvas.height = H;
 
-    const compKey = `${safeCols}x${safeRows}:${dim}:${scrambleSeed}:${quantizeMode}:${darkMapping}:${loadedArt ? 1 : 0}:${animState.completedSlots.size}:${Array.from(animState.completedSlots).join(',')}`;
-    if (prevCompletedKeyRef.current === compKey) return;
-    prevCompletedKeyRef.current = compKey;
+    if (!isVerticalShorts) {
+      const compKey = `${safeCols}x${safeRows}:${dim}:${scrambleSeed}:${quantizeMode}:${darkMapping}:${loadedArt ? 1 : 0}:${animState.completedSlots.size}:${Array.from(animState.completedSlots).join(',')}`;
+      if (prevCompletedKeyRef.current === compKey) return;
+      prevCompletedKeyRef.current = compKey;
+    } else {
+      prevCompletedKeyRef.current = '';
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -938,7 +947,90 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
         dim
       );
     }
+
+    if (isVerticalShorts && animState.activeSnaps.length > 0) {
+      for (const ct of animState.activeSnaps) {
+        const plan = plans[ct.slotIndex];
+        if (!plan) continue;
+        const dur = Math.max(0.01, ct.endSec - ct.startSec);
+        const rawT = Math.max(0, Math.min(1, (timeSec - ct.startSec) / dur));
+        const isFinal = ct.orderIndex === schedule.cubes.length - 1;
+
+        let scale = 1;
+        let lift = 0;
+        let rot = 0;
+        let alpha = 1;
+
+        if (rawT < 0.72) {
+          const k = easeOutCubic(rawT / 0.72);
+          lift = (1 - k) * (isFinal ? 1.45 : 1.0);
+          scale = lerp(isFinal ? 1.56 : 1.38, 1.0, k);
+          const dirSign = (ct.orderIndex % 2 === 0 ? 1 : -1);
+          rot = (1 - k) * dirSign * (isFinal ? 0.085 : 0.048);
+          alpha = Math.min(1, rawT / 0.14);
+        } else {
+          // Crisp magnetic settle micro-bounce when locking into slot
+          const b = (rawT - 0.72) / 0.28;
+          scale = 1 + Math.sin(b * Math.PI) * (isFinal ? 0.085 : 0.045);
+          lift = 0;
+          rot = 0;
+        }
+
+        const cx = plan.col * cubeSize + cubeSize * 0.5;
+        const cy = plan.row * cubeSize + cubeSize * 0.5;
+        const dropOffsetY = -lift * cubeSize * 0.36;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+
+        // Soft directional contact shadow tightening as cube snaps home
+        if (lift > 0.01) {
+          ctx.save();
+          ctx.translate(cx + lift * 4.5, cy + lift * 7.5);
+          ctx.rotate(rot);
+          ctx.fillStyle = `rgba(0, 0, 0, ${(0.28 + (1 - Math.min(1, lift)) * 0.22).toFixed(3)})`;
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.38)';
+          ctx.shadowBlur = 4 + lift * 10;
+          const shSize = cubeSize * (0.98 + lift * 0.06);
+          ctx.beginPath();
+          ctx.roundRect(-shSize * 0.5, -shSize * 0.5, shSize, shSize, Math.max(2, cubeSize * 0.06));
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Draw solved cube face snapping downward into the black frame
+        ctx.translate(cx, cy + dropOffsetY);
+        ctx.rotate(rot);
+        ctx.scale(scale, scale);
+
+        // Thin solid black ABS lower edge showing real cube thickness mid-drop
+        if (lift > 0.02) {
+          ctx.fillStyle = '#0c0d10';
+          ctx.beginPath();
+          ctx.roundRect(
+            -cubeSize * 0.5 + 0.3,
+            -cubeSize * 0.5 + 2.2,
+            cubeSize - 0.6,
+            cubeSize - 0.3,
+            Math.max(1.5, cubeSize * 0.04)
+          );
+          ctx.fill();
+        }
+
+        drawSeatedRubikCubeFlat(
+          ctx,
+          -cubeSize * 0.5,
+          -cubeSize * 0.5,
+          cubeSize,
+          plan.targetFront,
+          0.92,
+          dim
+        );
+        ctx.restore();
+      }
+    }
   }, [
+    isVerticalShorts,
     frameInner.width,
     frameInner.height,
     safeCols,
@@ -946,7 +1038,10 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     dim,
     cubeSize,
     plans,
+    schedule.cubes.length,
     animState.completedSlots,
+    animState.activeSnaps,
+    timeSec,
     scrambleSeed,
     quantizeMode,
     darkMapping,
@@ -985,32 +1080,41 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     });
   }, [activeHero, canvasW, canvasH]);
 
-  // Sequential deep marble shadowbox frame assembly
+  // Sequential deep marble shadowbox frame assembly (16:9 only; 9:16 Shorts starts 100% assembled!)
   const segProg = (start: number, end: number) =>
     easeOutCubic(Math.max(0, Math.min(1, (timeSec - start) / Math.max(0.01, end - start))));
 
-  const kraftK = segProg(RUBIK_HOOK_TIMING.kraftStart, RUBIK_HOOK_TIMING.kraftEnd);
-  const rightRailK = segProg(RUBIK_HOOK_TIMING.rightRailStart, RUBIK_HOOK_TIMING.rightRailEnd);
-  const leftRailK = segProg(RUBIK_HOOK_TIMING.leftRailStart, RUBIK_HOOK_TIMING.leftRailEnd);
-  const bottomRailK = segProg(RUBIK_HOOK_TIMING.bottomRailStart, RUBIK_HOOK_TIMING.bottomRailEnd);
-  const topRailK = segProg(RUBIK_HOOK_TIMING.topRailStart, RUBIK_HOOK_TIMING.topRailEnd);
+  const kraftK = isVerticalShorts ? 1 : segProg(RUBIK_HOOK_TIMING.kraftStart, RUBIK_HOOK_TIMING.kraftEnd);
+  const rightRailK = isVerticalShorts ? 1 : segProg(RUBIK_HOOK_TIMING.rightRailStart, RUBIK_HOOK_TIMING.rightRailEnd);
+  const leftRailK = isVerticalShorts ? 1 : segProg(RUBIK_HOOK_TIMING.leftRailStart, RUBIK_HOOK_TIMING.leftRailEnd);
+  const bottomRailK = isVerticalShorts ? 1 : segProg(RUBIK_HOOK_TIMING.bottomRailStart, RUBIK_HOOK_TIMING.bottomRailEnd);
+  const topRailK = isVerticalShorts ? 1 : segProg(RUBIK_HOOK_TIMING.topRailStart, RUBIK_HOOK_TIMING.topRailEnd);
   const railsReady = Math.min(1, (rightRailK + leftRailK + bottomRailK + topRailK) * 0.25);
 
   const slideRightDist = canvasW - frameOuter.x + 120;
   const slideBottomDist = canvasH - frameOuter.y + 90;
   const slideTopDist = frameOuter.y + fh + 90;
 
-  // Completion Outro: completed framed mosaic glides smoothly to DEAD CENTER
-  // + displays bold "CLOSE / EYES" on LEFT and "YOUR / 90%" (red!) on RIGHT!
-  // Holds for a FULL 10.0 SECONDS after frame settles at center!
-  const outroStartSec = schedule.faceCompleteSec + RUBIK_HOOK_TIMING.outroPauseSec;
+  // Completion Outro: completed framed mosaic glides smoothly to DEAD CENTER on 16:9,
+  // or stays locked dead-center on 9:16 Shorts while "CLOSE YOUR / EYES 90%" fades cleanly!
+  const outroStartSec =
+    schedule.faceCompleteSec + (isVerticalShorts ? 0.05 : RUBIK_HOOK_TIMING.outroPauseSec);
+  const outroGlideDur = isVerticalShorts
+    ? RUBIK_SHORTS_TIMING.outroPullbackSec
+    : RUBIK_HOOK_TIMING.outroGlideSec;
   const outroK = easeInOutCubic(
-    Math.max(0, Math.min(1, (timeSec - outroStartSec) / RUBIK_HOOK_TIMING.outroGlideSec))
+    Math.max(0, Math.min(1, (timeSec - outroStartSec) / Math.max(0.05, outroGlideDur)))
   );
   const textK = easeOutCubic(
-    Math.max(0, Math.min(1, (timeSec - (outroStartSec + 0.35)) / 0.70))
+    Math.max(
+      0,
+      Math.min(
+        1,
+        (timeSec - (outroStartSec + (isVerticalShorts ? 0.06 : 0.35))) /
+          (isVerticalShorts ? 0.42 : 0.70)
+      )
+    )
   );
-  const isVerticalShorts = orientation === 'vertical';
   const frameCenterX = frameOuter.x + fw * 0.5;
   const frameCenterY = frameOuter.y + fh * 0.5;
   const outroShiftX = isVerticalShorts ? 0 : (canvasW * 0.5 - frameCenterX) * outroK;
@@ -1024,7 +1128,11 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
 
   const sheenProgress = Math.max(
     0,
-    Math.min(1, (timeSec - (outroStartSec + RUBIK_HOOK_TIMING.outroGlideSec + 0.35)) / 2.2)
+    Math.min(
+      1,
+      (timeSec - (outroStartSec + outroGlideDur + (isVerticalShorts ? 0.2 : 0.35))) /
+        (isVerticalShorts ? 1.8 : 2.2)
+    )
   );
 
   // Subtle camera tracking (optional)
@@ -1051,6 +1159,27 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
       if (from < 0) return;
       cues.push({ key, from, dur: Math.max(4, Math.round(durSec * fps)), kind, volume });
     };
+
+    if (isVerticalShorts) {
+      // Crisp magnetic snap click right as each solved spiral cube lands (punchier final center lock!)
+      for (let i = 0; i < schedule.cubes.length; i++) {
+        const ct = schedule.cubes[i];
+        const isFinal = i === schedule.cubes.length - 1;
+        if ((ct.endSec + 1) * fps < frame - windowFrames || (ct.startSec - 1) * fps > frame + windowFrames) {
+          continue;
+        }
+        const snapTime = ct.startSec + (ct.endSec - ct.startSec) * 0.72;
+        addCue(
+          `s${i}-snap`,
+          snapTime,
+          isFinal ? 'lock' : i % 2 === 0 ? 'click' : 'pop',
+          isFinal ? 0.56 : 0.22 + (i % 3) * 0.03,
+          isFinal ? 0.42 : 0.16
+        );
+      }
+      addCue('s-reveal', outroStartSec + 0.04, 'whoosh', 0.22, 0.55);
+      return cues;
+    }
 
     // Realistic cascading drop/bounce clatter while cubes rain across the table
     for (let k = 0; k < 14; k++) {
@@ -1085,7 +1214,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     addCue('outro-glide', outroStartSec + 0.05, 'whoosh', 0.26, 0.70);
 
     return cues;
-  }, [schedule, fps, frame, outroStartSec]);
+  }, [isVerticalShorts, schedule, fps, frame, outroStartSec]);
 
   const gentleLightPulse = 0.96 + 0.04 * Math.sin(timeSec * 0.6);
 
@@ -1160,7 +1289,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           />
         )}
 
-        {/* 2b. TOP (9:16 Shorts): EXACT frameInner-sized cropped reference photo card */}
+        {/* 2b. TOP (9:16 Shorts): Physical matte photographic print lying naturally on the white studio table */}
         {isVerticalShorts && (
           <div
             style={{
@@ -1169,24 +1298,70 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
               top: pileRect.y,
               width: pileRect.width,
               height: pileRect.height,
-              overflow: 'hidden',
-              borderRadius: 6,
-              backgroundColor: '#FFFFFF',
-              border: '3px solid #15171B',
-              boxShadow: '0 14px 36px rgba(0, 0, 0, 0.14), 0 3px 10px rgba(0, 0, 0, 0.10)',
+              borderRadius: 2,
+              backgroundColor: '#F3F2EE',
+              padding: 0,
+              boxShadow:
+                '0 18px 34px rgba(16, 18, 22, 0.14), 0 6px 12px rgba(16, 18, 22, 0.11), 0 1px 2px rgba(16, 18, 22, 0.18), 0 0 0 1px rgba(16, 18, 22, 0.18)',
             }}
           >
-            <Img
-              src={resolvedArtworkSrc}
+            <div
               style={{
+                position: 'relative',
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
-                objectPosition: 'center center',
-                transform: `scale(${Math.max(1, Math.min(1.6, Number(imageZoom) || 1)).toFixed(3)})`,
-                transformOrigin: 'center center',
+                overflow: 'hidden',
+                borderRadius: 1,
+                backgroundColor: '#EAE8E3',
               }}
-            />
+            >
+              <Img
+                src={resolvedArtworkSrc}
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                  objectPosition: 'center center',
+                  filter: 'contrast(0.95) saturate(0.92) brightness(0.99)',
+                  transform: `scale(${Math.max(1, Math.min(1.6, Number(imageZoom) || 1)).toFixed(3)})`,
+                  transformOrigin: 'center center',
+                }}
+              />
+              {/* Fine matte photo-paper surface grain matching white studio table */}
+              {filmGrainUrl && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    backgroundImage: `url(${filmGrainUrl})`,
+                    backgroundRepeat: 'repeat',
+                    opacity: 0.24,
+                    mixBlendMode: 'soft-light',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+              {/* Soft directional studio light falloff across satin-matte print */}
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  background:
+                    'linear-gradient(135deg, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0.03) 36%, rgba(20,22,26,0.00) 60%, rgba(20,22,26,0.09) 100%)',
+                  pointerEvents: 'none',
+                }}
+              />
+              {/* Tiny beveled top-left print highlight & bottom-right paper edge */}
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  boxShadow:
+                    'inset 1px 1px 0 rgba(255,255,255,0.34), inset -1px -1px 0 rgba(0,0,0,0.22)',
+                  pointerEvents: 'none',
+                }}
+              />
+            </div>
           </div>
         )}
 
@@ -1632,8 +1807,8 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           }}
         />
 
-        {/* Optional subtle move notation chip */}
-        {showNotationHud && activeHero && (
+        {/* Optional subtle move notation chip (16:9 solving mode only) */}
+        {!isVerticalShorts && showNotationHud && activeHero && (
           <div
             style={{
               position: 'absolute',
@@ -1692,9 +1867,11 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           style={{
             position: 'absolute',
             inset: 0,
-            boxShadow: isMarble
-              ? 'inset 0 0 120px rgba(0, 0, 0, 0.48)'
-              : `inset 0 0 110px rgba(30, 16, 6, ${lightPreset.vignetteOpacity})`,
+            boxShadow: isVerticalShorts
+              ? 'inset 0 0 88px rgba(24, 28, 36, 0.11)'
+              : isMarble
+                ? 'inset 0 0 120px rgba(0, 0, 0, 0.48)'
+                : `inset 0 0 110px rgba(30, 16, 6, ${lightPreset.vignetteOpacity})`,
             pointerEvents: 'none',
             zIndex: 82,
           }}
@@ -1706,8 +1883,8 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
               inset: 0,
               backgroundImage: `url(${filmGrainUrl})`,
               backgroundRepeat: 'repeat',
-              opacity: isMarble ? 0.14 : 0.18,
-              mixBlendMode: 'overlay',
+              opacity: isVerticalShorts ? 0.08 : isMarble ? 0.14 : 0.18,
+              mixBlendMode: isVerticalShorts ? 'multiply' : 'overlay',
               pointerEvents: 'none',
               zIndex: 83,
             }}
