@@ -9,14 +9,14 @@ on:
         required: true
         type: string
       render_mode:
-        description: 'still (1 hero 3D PNG), test5s (short test clip), or full (full 3D video)'
+        description: 'still (storyboard PNGs), test5s (short test clip), or full (full 3D video)'
         required: false
         default: 'still'
         type: string
       parts:
         description: 'Parallel runners for animation (1-10)'
         required: false
-        default: '4'
+        default: '10'
         type: string
       aspect_ratio:
         description: '9:16 (Shorts) or 16:9 (Long POV with male hands)'
@@ -30,7 +30,7 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       job_id: ${{ steps.meta.outputs.job_id }}
       render_mode: ${{ steps.meta.outputs.render_mode }}
@@ -108,6 +108,62 @@ jobs:
             fs.appendFileSync(out, 'matrix=' + JSON.stringify(matrix) + '\n');
           " "$INFO"
 
+      - name: Check Python script syntax
+        run: python3 -m py_compile blender/render_rubik.py
+
+      - name: Install & verify system libs (with retries)
+        timeout-minutes: 6
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          install_with_retry() {
+            for attempt in 1 2 3 4; do
+              echo "apt install attempt $attempt/4..."
+              if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq && \
+                 sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -qq --no-install-recommends --fix-missing \
+                   xz-utils libxi6 libxrender1 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libgl1 ffmpeg; then
+                return 0
+              fi
+              echo "apt attempt $attempt failed; waiting before retry..."
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          install_with_retry
+          ffmpeg -version | head -n 1
+
+      - name: Cache Blender 3.6.17 LTS (warmed once for all runners)
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender-3.6.17
+          key: blender-3.6.17-linux-x64
+
+      - name: Download Blender 3.6.17 LTS (if not cached)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        run: |
+          for attempt in 1 2 3; do
+            if curl -fsSL --retry 4 --retry-delay 5 --max-time 300 -o /tmp/blender.tar.xz \
+              https://download.blender.org/release/Blender3.6/blender-3.6.17-linux-x64.tar.xz; then
+              break
+            fi
+            echo "Blender download attempt $attempt failed; retrying..."
+            sleep $((attempt * 6))
+          done
+          test -s /tmp/blender.tar.xz
+          sudo mkdir -p /opt/blender-3.6.17
+          sudo tar -xf /tmp/blender.tar.xz -C /opt/blender-3.6.17 --strip-components=1
+          rm -f /tmp/blender.tar.xz
+
+      - name: Preflight verify Blender scene build (0 frames, catches all errors early!)
+        timeout-minutes: 5
+        run: |
+          /opt/blender-3.6.17/blender --version | head -n 2
+          /opt/blender-3.6.17/blender --background --python-exit-code 1 --python blender/render_rubik.py -- \
+            --scene blender_out/blender_scene.json \
+            --mode check \
+            --still-shot placing
+
       - name: Upload prepared Blender scene
         uses: actions/upload-artifact@v4
         with:
@@ -134,27 +190,57 @@ jobs:
           name: blender-scene-${{ needs.prepare.outputs.job_id }}
           path: blender_out
 
-      - name: Install FFmpeg & libs
-        timeout-minutes: 5
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg xz-utils libxi6 libxrender1 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libgl1
-
-      - name: Cache Blender 3.6.17 LTS
+      - name: Restore cached Blender 3.6.17 LTS
         id: cache-blender
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /opt/blender-3.6.17
           key: blender-3.6.17-linux-x64
 
-      - name: Download Blender 3.6.17 LTS (if not cached)
+      - name: Download Blender 3.6.17 LTS (fallback if cache miss)
         if: steps.cache-blender.outputs.cache-hit != 'true'
         timeout-minutes: 10
         run: |
-          curl -sSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender3.6/blender-3.6.17-linux-x64.tar.xz
+          for attempt in 1 2 3; do
+            if curl -fsSL --retry 4 --retry-delay 5 --max-time 300 -o /tmp/blender.tar.xz \
+              https://download.blender.org/release/Blender3.6/blender-3.6.17-linux-x64.tar.xz; then
+              break
+            fi
+            sleep $((attempt * 6))
+          done
+          test -s /tmp/blender.tar.xz
           sudo mkdir -p /opt/blender-3.6.17
           sudo tar -xf /tmp/blender.tar.xz -C /opt/blender-3.6.17 --strip-components=1
           rm -f /tmp/blender.tar.xz
+
+      - name: Ensure only missing runtime libs & FFmpeg (fast + retry-safe)
+        timeout-minutes: 6
+        env:
+          RENDER_MODE: ${{ needs.prepare.outputs.render_mode }}
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          PKGS=""
+          if ldd /opt/blender-3.6.17/blender 2>/dev/null | grep -q "not found"; then
+            PKGS="$PKGS libxi6 libxrender1 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libgl1"
+          fi
+          if [ "$RENDER_MODE" != "still" ] && ! command -v ffmpeg >/dev/null 2>&1; then
+            PKGS="$PKGS ffmpeg"
+          fi
+          if [ -z "$PKGS" ]; then
+            echo "All required runtime libs & FFmpeg are already present! Skipping apt-get."
+            exit 0
+          fi
+          echo "Installing missing packages:$PKGS"
+          for attempt in 1 2 3 4; do
+            if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq && \
+               sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -qq --no-install-recommends --fix-missing $PKGS; then
+              exit 0
+            fi
+            echo "apt attempt $attempt/4 failed; waiting..."
+            sleep $((attempt * 6))
+          done
+          # Last-resort fallback: install without update if mirror index was transient
+          sudo apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends --fix-missing $PKGS
 
       - name: Render 3D Storyboard Still ${{ matrix.part }}
         if: needs.prepare.outputs.render_mode == 'still'
@@ -182,7 +268,7 @@ jobs:
           fi
           echo "Rendering storyboard still ${LABEL} (shot=${SHOT})..."
           mkdir -p out
-          /opt/blender-3.6.17/blender --background --python blender/render_rubik.py -- \
+          /opt/blender-3.6.17/blender --background --python-exit-code 1 --python blender/render_rubik.py -- \
             --scene blender_out/blender_scene.json \
             --mode still \
             --still-shot "$SHOT" \
@@ -210,7 +296,7 @@ jobs:
           PADDED=$(printf "%02d" "$PART_INDEX")
           echo "Rendering Blender shard $((PART_INDEX+1))/$TOTAL_PARTS: frames $START..$END ($SIZE f)"
 
-          /opt/blender-3.6.17/blender --background --python blender/render_rubik.py -- \
+          /opt/blender-3.6.17/blender --background --python-exit-code 1 --python blender/render_rubik.py -- \
             --scene blender_out/blender_scene.json \
             --mode chunk \
             --start "$START" \
@@ -252,10 +338,21 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install FFmpeg
+      - name: Ensure FFmpeg (skip if already installed, retry-safe)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          if command -v ffmpeg >/dev/null 2>&1; then
+            echo "FFmpeg already installed."
+            exit 0
+          fi
+          export DEBIAN_FRONTEND=noninteractive
+          for attempt in 1 2 3 4; do
+            if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq && \
+               sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -qq --no-install-recommends --fix-missing ffmpeg; then
+              exit 0
+            fi
+            sleep $((attempt * 6))
+          done
+          exit 1
 
       - name: Install dependencies
         if: needs.prepare.outputs.render_mode != 'still'
@@ -295,7 +392,6 @@ jobs:
           TITLE: ${{ needs.prepare.outputs.title }}
         run: |
           mkdir -p out
-          # Write ABSOLUTE paths so FFmpeg concat (relative to out/parts.txt) finds every shard
           find "$PWD/dl" -type f -name "part_*.mp4" | awk -F/ '{print $NF "\t" $0}' | sort -k1,1 | cut -f2- | while IFS= read -r f; do
             printf "file '%s'\n" "$f"
           done > out/parts.txt

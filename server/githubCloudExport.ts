@@ -794,24 +794,28 @@ export async function startCloudExportJob(args: {
     );
   }
 
-  // Enforce single active cloud render across BOTH workflows so all runner capacity finishes one job first
+  // Enforce single active cloud render across BOTH workflows (fail-safe: never skip if GitHub check errors!)
+  const ACTIVE_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
   for (const wf of [WORKFLOW_FILE, BLENDER_WORKFLOW_FILE]) {
     const activeRes = await ghFetch(
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${wf}/runs?per_page=10`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/workflows/${wf}/runs?per_page=20`,
       env.token
     );
-    if (activeRes.ok) {
-      const activeJson = (await activeRes.json()) as {
-        workflow_runs?: Array<{ id: number; display_title: string; status: string }>;
-      };
-      const running = (activeJson.workflow_runs || []).find(
-        (r) => r.status === 'queued' || r.status === 'in_progress'
+    if (!activeRes.ok) {
+      throw new Error(
+        `Could not verify existing GitHub renders (HTTP ${activeRes.status}). Wait a moment and try again so no active render is interrupted.`
       );
-      if (running) {
-        throw new Error(
-          `A cloud render is already running (${running.display_title}). Wait for it to finish or cancel it first — only 1 cloud render runs at a time.`
-        );
-      }
+    }
+    const activeJson = (await activeRes.json()) as {
+      workflow_runs?: Array<{ id: number; display_title: string; status: string }>;
+    };
+    const running = (activeJson.workflow_runs || []).find((r) =>
+      ACTIVE_STATUSES.has(String(r.status || '').toLowerCase())
+    );
+    if (running) {
+      throw new Error(
+        `A cloud render is already running (${running.display_title}). Wait for it to finish or cancel it first — only 1 cloud render runs at a time.`
+      );
     }
   }
 

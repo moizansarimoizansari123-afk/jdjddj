@@ -185,34 +185,85 @@ async function generateShortsOutroOverlayPng(
   width: number,
   height: number
 ): Promise<void> {
-  // Crisp high-DPI vertical Shorts outro overlay matching user's exact text layout:
-  // Top: CLOSE YOUR (white) | Bottom: EYES (white) 90% (red #FF2436)
-  const topFontSize = Math.round(width * 0.125);
-  const bottomFontSize = Math.round(width * 0.14);
-  const strokeW = Math.max(4, Math.round(width * 0.01));
+  // Bold dark charcoal + vivid red text tailored for the crisp white 9:16 Shorts squint-illusion backdrop!
+  const topFontSize = Math.round(width * 0.088);
+  const bottomFontSize = Math.round(width * 0.095);
 
   const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-  <defs>
-    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#000000" flood-opacity="0.88"/>
-    </filter>
-  </defs>
-  <g filter="url(#sh)" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-weight="900" text-anchor="middle" letter-spacing="4">
-    <text x="${width / 2}" y="${Math.round(height * 0.155)}" font-size="${topFontSize}" fill="#FFFFFF" stroke="#000000" stroke-width="${strokeW}" paint-order="stroke fill">CLOSE</text>
-    <text x="${width / 2}" y="${Math.round(height * 0.24)}" font-size="${topFontSize}" fill="#FFFFFF" stroke="#000000" stroke-width="${strokeW}" paint-order="stroke fill">YOUR</text>
-    <text x="${width / 2}" y="${Math.round(height * 0.805)}" font-size="${bottomFontSize}" fill="#FFFFFF" stroke="#000000" stroke-width="${strokeW}" paint-order="stroke fill">EYES</text>
-    <text x="${width / 2}" y="${Math.round(height * 0.90)}" font-size="${Math.round(bottomFontSize * 1.15)}" fill="#FF2436" stroke="#000000" stroke-width="${strokeW}" paint-order="stroke fill">90%</text>
+  <g font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-weight="900" text-anchor="middle" letter-spacing="3">
+    <text x="${width / 2}" y="${Math.round(height * 0.068)}" font-size="${topFontSize}" fill="#14161A">CLOSE YOUR</text>
+    <text x="${width / 2}" y="${Math.round(height * 0.962)}" font-size="${bottomFontSize}" fill="#14161A">EYES <tspan fill="#FF2436">90%</tspan></text>
   </g>
 </svg>`;
 
-  await sharp(Buffer.from(svg))
+  await sharp(Buffer.from(svg)).png().toFile(outPath);
+}
+
+async function generateShortsRefPhotoTexturePng(
+  outPath: string,
+  imgPath: string,
+  cols: number,
+  rows: number,
+  zoomRaw: number
+): Promise<void> {
+  // Exact same center crop & aspect ratio as the mosaic frame inner area (for real 3D photo print in Blender!)
+  const zoom = Math.max(1.0, Math.min(1.6, Number(zoomRaw) || 1.0));
+  const meta = await sharp(imgPath).metadata();
+  const srcW = meta.width || 800;
+  const srcH = meta.height || 800;
+  const targetRatio = cols / rows;
+  const srcRatio = srcW / srcH;
+  let cropW = srcW;
+  let cropH = srcH;
+  if (srcRatio > targetRatio) {
+    cropW = Math.round(srcH * targetRatio);
+  } else {
+    cropH = Math.round(srcW / targetRatio);
+  }
+  cropW = Math.max(1, Math.round(cropW / zoom));
+  cropH = Math.max(1, Math.round(cropH / zoom));
+  const left = Math.max(0, Math.round((srcW - cropW) / 2));
+  const top = Math.max(0, Math.round((srcH - cropH) / 2));
+
+  const outW = 1024;
+  const outH = Math.max(256, Math.round(outW / targetRatio));
+  await sharp(imgPath)
+    .extract({ left, top, width: cropW, height: cropH })
+    .resize(outW, outH, { fit: 'fill', kernel: 'lanczos3' })
     .png()
     .toFile(outPath);
 }
 
-function buildSolveOrder(cols: number, rows: number, seed: number): number[] {
-  // Bottom-to-top snake order so the portrait builds naturally like a real artist placing cubes
+function buildSpiralRingOrder(cols: number, rows: number): number[] {
+  // Exact clockwise outer border ring -> inner ring -> center cube(s) LAST!
+  const order: number[] = [];
+  let top = 0;
+  let bottom = rows - 1;
+  let left = 0;
+  let right = cols - 1;
+  while (top <= bottom && left <= right) {
+    for (let c = left; c <= right; c++) order.push(top * cols + c);
+    top++;
+    for (let r = top; r <= bottom; r++) order.push(r * cols + right);
+    right--;
+    if (top <= bottom) {
+      for (let c = right; c >= left; c--) order.push(bottom * cols + c);
+      bottom--;
+    }
+    if (left <= right) {
+      for (let r = bottom; r >= top; r--) order.push(r * cols + left);
+      left++;
+    }
+  }
+  return order;
+}
+
+function buildSolveOrder(cols: number, rows: number, seed: number, isLong = false): number[] {
+  if (!isLong) {
+    return buildSpiralRingOrder(cols, rows);
+  }
+  // 16:9 Long POV keeps bottom-to-top snake artist order untouched
   const order: number[] = [];
   for (let r = rows - 1; r >= 0; r--) {
     const rev = (rows - 1 - r) % 2 === 1;
@@ -374,17 +425,18 @@ async function main(): Promise<void> {
 
   const cubeStickers = await quantizeImageWithSharp(imgDiskPath, cols, rows, cubeDim, cfg);
   const rand = seededRand(Number(cfg.scrambleSeed) || 583917);
-  const solveOrder = buildSolveOrder(cols, rows, Number(cfg.scrambleSeed) || 583917);
+  const solveOrder = buildSolveOrder(cols, rows, Number(cfg.scrambleSeed) || 583917, isLong);
   const nCubes = cols * rows;
 
-  // Compute physical board dimensions matching render_rubik.py tightly (eliminates black gaps!)
+  // Real chunky 3D Rubik's cube proportions (sharp precision speedcube feel, zero flat coaster look!)
   const cubeSize = 0.91;
-  const cubeGap = isLong ? 0.012 : 0.018;
-  const cubeHeight = 0.48;
+  const cubeGap = isLong ? 0.009 : 0.014;
+  const cubeHeight = 0.86;
   const pitch = cubeSize + cubeGap;
   const boardW = cols * pitch + cubeGap;
   const boardH = rows * pitch + cubeGap;
-  const frameThick = 0.56;
+  const frameThick = 0.54;
+  const frameH = Number((cubeHeight + 0.08).toFixed(3));
 
   // Timing schedule
   let dropStartSec = 0;
@@ -422,16 +474,17 @@ async function main(): Promise<void> {
     }
   } else {
     if (isTest) {
-      introEndSec = 0.9;
-      solveDurationSec = 1.9;
-      outroPullbackSec = 0.7;
-      outroHoldSec = 1.5;
+      // Ultra-snappy 5.0s Shorts test showing crisp spiral ring snapping & instant reveal
+      introEndSec = 0.15;
+      solveDurationSec = 3.25;
+      outroPullbackSec = 0.25;
+      outroHoldSec = 1.35;
     } else {
-      introEndSec = 2.2;
-      const perCube = Math.max(0.28, Math.min(0.65, 42 / Math.max(1, nCubes)));
-      solveDurationSec = Math.max(14, Math.min(72, nCubes * perCube));
-      outroPullbackSec = 2.2;
-      outroHoldSec = 10.0;
+      // Fast, viral ~26s Shorts total! Frame already built from frame 1 -> crisp solved cubes snap in outer->inner->center!
+      introEndSec = 0.25;
+      solveDurationSec = 20.5;
+      outroPullbackSec = 0.35;
+      outroHoldSec = 5.4;
     }
   }
 
@@ -458,61 +511,75 @@ async function main(): Promise<void> {
       ? 0.34
       : Math.max(0.45, Math.min(0.75, (solveDurationSec / Math.max(1, nCubes)) * 2.4));
 
+  // Precompute clean non-overlapping 3D sweeping helix/ribbon hook slots for Long 16:9
+  const hookCols = Math.max(4, Math.ceil(Math.sqrt(nCubes * 1.9)));
+  const hookRows = Math.max(1, Math.ceil(nCubes / hookCols));
+  const hookSpacingX = cubeSize * 1.56;
+  const hookSpacingY = cubeSize * 1.62;
+
   const cubes = solveOrder.map((slotIndex, orderIdx) => {
     const r = Math.floor(slotIndex / cols);
     const c = slotIndex % cols;
 
     if (isLong) {
-      // Phase 1: Drop hook spread across marble workbench
-      const dropSpan = Math.max(0.2, dropEndSec - dropStartSec - 0.52);
-      const dropDelay = Number((dropStartSec + (orderIdx / Math.max(1, nCubes)) * dropSpan + rand() * 0.08).toFixed(3));
+      // Phase 1: Cinematic non-overlapping 3D Wave Ribbon Cascade (zero random collisions!)
+      const hCol = orderIdx % hookCols;
+      const hRow = Math.floor(orderIdx / hookCols);
+      const u = hookCols > 1 ? hCol / (hookCols - 1) - 0.5 : 0; // -0.5..0.5
+      const v = hookRows > 1 ? hRow / (hookRows - 1) - 0.5 : 0; // -0.5..0.5
+      const spanX = (hookCols - 1) * hookSpacingX;
+      const spanY = (hookRows - 1) * hookSpacingY;
+      // Graceful curved ribbon sweep across the marble frame with clear depth separation
+      const dropX = Number((u * spanX - 0.45 + Math.sin(v * 2.4) * 0.42).toFixed(3));
+      const dropY = Number((v * spanY * 0.92 + Math.sin(u * Math.PI * 1.4) * 0.65).toFixed(3));
+      // Dramatic elevated wave crest (keeps hero cubes crisp, floating & catching studio rim lights!)
+      const waveCrest = Math.cos(u * Math.PI * 1.05) * 1.45 + Math.sin((u + v) * Math.PI * 1.3) * 0.85;
+      const dropZ = Number((2.35 + (v + 0.5) * 1.45 + Math.max(-0.5, waveCrest)).toFixed(3));
+      // Dynamic showcase angles so every cube exposes 3 multi-color 6x6 crystal faces to camera
+      const dropRotX = Number((0.48 + Math.sin(u * 4.2 + hRow) * 0.34).toFixed(3));
+      const dropRotY = Number((-0.44 + Math.cos(v * 3.8 + hCol) * 0.36).toFixed(3));
+      const dropRotZ = Number((0.35 + u * 0.9 + (rand() - 0.5) * 0.28).toFixed(3));
+
+      // Ripple wave landing timing left-to-right for crisp commercial snap + SFX clatter
+      const dropSpan = Math.max(0.25, dropEndSec - dropStartSec - 0.56);
+      const waveFrac = Math.max(0, Math.min(1, (u + 0.5) * 0.72 + (v + 0.5) * 0.28));
+      const dropDelay = Number((dropStartSec + waveFrac * dropSpan).toFixed(3));
       const dropDur = isTest ? 0.42 : 0.62;
       const dropLandSec = Number(Math.min(dropEndSec, dropDelay + dropDur).toFixed(3));
-      const dropX = Number(((rand() - 0.5) * (boardW * 1.95) - 0.6).toFixed(3));
-      const dropY = Number(((rand() - 0.5) * (boardH * 1.18)).toFixed(3));
-      const dropZ = Number((3.6 + rand() * 5.2).toFixed(3));
-      const dropRotX = Number(((rand() - 0.5) * 1.25).toFixed(3));
-      const dropRotY = Number(((rand() - 0.5) * 1.25).toFixed(3));
-      const dropRotZ = Number(((rand() - 0.5) * 3.14).toFixed(3));
 
-      // Phase 2: Gather left into a neat multi-layer Rubik's supply pile
+      // Phase 2: Curved magnetic sweep into a razor-neat stacked Rubik's supply arsenal on the left
       const layer = Math.floor((nCubes - 1 - orderIdx) / maxPerLayer);
       const idxInLayer = (nCubes - 1 - orderIdx) % maxPerLayer;
       const pr = Math.floor(idxInLayer / pileCols);
       const pc = idxInLayer % pileCols;
       const pRows = Math.ceil(maxPerLayer / pileCols);
-      const pileX = Number((pileCenterX + (pc - (pileCols - 1) / 2) * pilePitch + (rand() - 0.5) * 0.16).toFixed(3));
-      const pileY = Number((((pRows - 1) / 2 - pr) * pilePitch * 1.04 + (rand() - 0.5) * 0.16).toFixed(3));
-      const pileZ = Number((0.04 + cubeHeight / 2 + layer * (cubeHeight + 0.02)).toFixed(3));
-      const pileRotZ = Number(((rand() - 0.5) * 0.42).toFixed(3));
+      const pileX = Number((pileCenterX + (pc - (pileCols - 1) / 2) * pilePitch + (rand() - 0.5) * 0.08).toFixed(3));
+      const pileY = Number((((pRows - 1) / 2 - pr) * pilePitch * 1.04 + (rand() - 0.5) * 0.08).toFixed(3));
+      const pileZ = Number((0.05 + cubeHeight / 2 + layer * (cubeHeight + 0.025)).toFixed(3));
+      const pileRotZ = Number(((rand() - 0.5) * 0.22).toFixed(3));
 
       const gSpan = Math.max(0.15, gatherEndSec - gatherStartSec - 0.45);
       const gStart = Number((gatherStartSec + (orderIdx / Math.max(1, nCubes)) * gSpan * 0.65).toFixed(3));
       const gEnd = Number(Math.min(gatherEndSec, gStart + (isTest ? 0.45 : 0.72)).toFixed(3));
 
       // Phase 3: Hand picks cube sequentially from left pile and seats it flush inside the frame!
-      const frac = nCubes > 1 ? orderIdx / (nCubes - 1) : 0;
       const isHeroHandPick = isLong && (!isTest || orderIdx >= nCubes - handPickLimit);
       let startSec: number;
       let landSec: number;
       if (isLong && isTest && isHeroHandPick) {
-        // Reserve the crisp final slots of the 6s test specifically for slow, unmistakable male hand pickups!
         const hi = orderIdx - (nCubes - handPickLimit);
         const hStep = (solveDurationSec * 0.62) / Math.max(1, handPickLimit);
         startSec = Number((introEndSec + solveDurationSec * 0.35 + hi * hStep).toFixed(3));
         landSec = Number(Math.min(solveEndSec, startSec + hStep * 0.85).toFixed(3));
       } else if (isLong && isTest) {
-        // Quick cascade fill for background cubes in the 6s demo so you see a rich portrait while hand finishes!
         const bFrac = orderIdx / Math.max(1, nCubes - handPickLimit);
         startSec = Number((introEndSec + bFrac * solveDurationSec * 0.24).toFixed(3));
         landSec = Number(Math.min(introEndSec + solveDurationSec * 0.34, startSec + 0.22).toFixed(3));
       } else {
-        // Full Long video: sequential human hand pickup & placement one cube at a time!
         const slotDur = solveDurationSec / Math.max(1, nCubes);
         startSec = Number((introEndSec + orderIdx * slotDur).toFixed(3));
         landSec = Number(Math.min(solveEndSec, startSec + slotDur * 0.88).toFixed(3));
       }
-      void frac;
 
       return {
         slotIndex,
@@ -537,18 +604,21 @@ async function main(): Promise<void> {
         pileZ,
         pileRotZ,
         isHandPick: isHeroHandPick,
+        sideVariant: slotIndex % 4,
       };
     }
 
-    // Shorts (9:16) — keep exact snappy proven flow!
+    // Shorts (9:16) — exact spiral-in Outer->Inner->Center zero-hand reveal with suspense pause on final cube!
     const frac = nCubes > 1 ? orderIdx / (nCubes - 1) : 0;
-    const startSec = Number((introEndSec + frac * Math.max(0.1, solveDurationSec - flightDur * 0.75)).toFixed(3));
+    const isFinalCube = orderIdx === nCubes - 1;
+    const suspenseShift = isFinalCube ? 0.35 : 0;
+    const startSec = Number((introEndSec + frac * Math.max(0.1, solveDurationSec - flightDur * 0.75 - 0.35) + suspenseShift).toFixed(3));
     const landSec = Number(Math.min(solveEndSec, startSec + flightDur).toFixed(3));
-    const angle = rand() * Math.PI * 2;
-    const dist = 0.7 + rand() * 3.8;
-    const scatterX = Number((Math.cos(angle) * dist * 1.15).toFixed(3));
-    const scatterY = Number((-5.5 - rand() * 3.6).toFixed(3));
-    const scatterRotZ = Number(((rand() - 0.5) * 1.35).toFixed(3));
+    const angle = (orderIdx / Math.max(1, nCubes)) * Math.PI * 2;
+    const dist = Math.max(boardW, boardH) * 0.82;
+    const scatterX = Number((Math.cos(angle) * dist).toFixed(3));
+    const scatterY = Number((Math.sin(angle) * dist).toFixed(3));
+    const scatterRotZ = Number(((rand() - 0.5) * 0.55).toFixed(3));
 
     return {
       slotIndex,
@@ -562,6 +632,7 @@ async function main(): Promise<void> {
       scatterY,
       scatterRotZ,
       isHandPick: false,
+      sideVariant: slotIndex % 4,
     };
   });
 
@@ -578,10 +649,21 @@ async function main(): Promise<void> {
   const sfxLockPath = resolvePublicFile(RUBIK_ASSETS.sfxLock);
 
   let outroOverlayRel: string | null = null;
+  let refPhotoTexRel: string | null = null;
   if (!isLong) {
     const outroOverlayPath = path.join(outDir, 'outro_overlay.png');
     await generateShortsOutroOverlayPng(outroOverlayPath, width, height);
     outroOverlayRel = path.relative(process.cwd(), outroOverlayPath).replace(/\\/g, '/');
+
+    const refPhotoPath = path.join(outDir, 'ref_photo_crop.png');
+    await generateShortsRefPhotoTexturePng(
+      refPhotoPath,
+      imgDiskPath,
+      cols,
+      rows,
+      Number(cfg.imageZoom) || 1.0
+    );
+    refPhotoTexRel = path.relative(process.cwd(), refPhotoPath).replace(/\\/g, '/');
   }
 
   const sceneData = {
@@ -591,6 +673,7 @@ async function main(): Promise<void> {
     aspect,
     enableHands: isLong,
     enableOutroOverlay: !isLong,
+    shortsWhiteBg: !isLong,
     width,
     height,
     fps,
@@ -612,6 +695,7 @@ async function main(): Promise<void> {
     cubeGap,
     cubeHeight,
     frameThick,
+    frameH,
     frameWorkOffsetX,
     pileCenterX,
     theme: cfg.theme || 'black-marble',
@@ -625,6 +709,7 @@ async function main(): Promise<void> {
     sfxClickPath,
     sfxLockPath,
     outroOverlayPath: outroOverlayRel,
+    refPhotoTexPath: refPhotoTexRel,
     cubes,
   };
 
@@ -635,9 +720,11 @@ async function main(): Promise<void> {
     JSON.stringify({
       scenePath,
       outroOverlayPath: outroOverlayRel,
+      refPhotoTexPath: refPhotoTexRel,
       blenderMode,
       aspect,
       enableOutroOverlay: !isLong,
+      shortsWhiteBg: !isLong,
       width,
       height,
       fps,

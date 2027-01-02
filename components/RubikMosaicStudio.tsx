@@ -277,6 +277,7 @@ export const RubikMosaicStudio: React.FC = () => {
   });
   const [blueprintCounts, setBlueprintCounts] = useState<Record<RubikColorKey, number> | null>(null);
   const [cloudOpen, setCloudOpen] = useState(false);
+  const autoOpenedActiveRef = useRef(false);
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
@@ -719,20 +720,48 @@ export const RubikMosaicStudio: React.FC = () => {
     [parseJsonSafe]
   );
 
+  const isActiveRunStatus = (s?: string | null) => {
+    const v = String(s || '').toLowerCase();
+    return v === 'queued' || v === 'in_progress' || v === 'waiting' || v === 'pending' || v === 'requested';
+  };
+
+  const activeCloudRun = cloudStatus?.runs?.find((r) => isActiveRunStatus(r.status)) || null;
+  const hasActiveCloudRun = Boolean(activeCloudRun);
+  const cloudStatusChecking = cloudStatus === null;
+  const startButtonsLocked = cloudBusy || hasActiveCloudRun || cloudStatusChecking;
+
+  // Always check GitHub on app load (even after laptop restart/power cut!) so live renders show immediately!
   useEffect(() => {
-    if (!cloudOpen) return;
     void refreshCloudStatus(false);
+  }, [refreshCloudStatus]);
+
+  // Auto-open the Cloud Render drawer once when an in-progress/queued render is found on GitHub
+  useEffect(() => {
+    if (hasActiveCloudRun && !autoOpenedActiveRef.current) {
+      autoOpenedActiveRef.current = true;
+      setCloudOpen(true);
+    }
+    if (!hasActiveCloudRun) {
+      autoOpenedActiveRef.current = false;
+    }
+  }, [hasActiveCloudRun]);
+
+  // Keep polling faster while panel is open or a render is active in the background
+  useEffect(() => {
+    if (!cloudOpen && !hasActiveCloudRun) return;
+    const ms = hasActiveCloudRun ? 20_000 : 30_000;
     const id = window.setInterval(() => {
       void refreshCloudStatus(false);
-    }, 25_000);
+    }, ms);
     return () => window.clearInterval(id);
-  }, [cloudOpen, refreshCloudStatus]);
-
-  const hasActiveCloudRun = Boolean(
-    cloudStatus?.runs?.some((r) => r.status === 'queued' || r.status === 'in_progress')
-  );
+  }, [cloudOpen, hasActiveCloudRun, refreshCloudStatus]);
 
   const startCloudRender = async () => {
+    if (cloudStatusChecking) {
+      setCloudOpen(true);
+      setCloudError('Checking GitHub for an active render — please wait a second.');
+      return;
+    }
     if (hasActiveCloudRun) {
       setCloudOpen(true);
       setCloudError('A cloud render is already running. Wait for it to finish or click Cancel first.');
@@ -773,6 +802,11 @@ export const RubikMosaicStudio: React.FC = () => {
   };
 
   const startBlenderShorts = async (blenderMode: 'still' | 'test5s' | 'full') => {
+    if (cloudStatusChecking) {
+      setCloudOpen(true);
+      setCloudError('Checking GitHub for an active render — please wait a second.');
+      return;
+    }
     if (hasActiveCloudRun) {
       setCloudOpen(true);
       setCloudError('A cloud render is already running. Wait for it to finish or click Cancel first.');
@@ -820,6 +854,11 @@ export const RubikMosaicStudio: React.FC = () => {
   };
 
   const startBlenderLong = async (blenderMode: 'still' | 'test5s' | 'full') => {
+    if (cloudStatusChecking) {
+      setCloudOpen(true);
+      setCloudError('Checking GitHub for an active render — please wait a second.');
+      return;
+    }
     if (hasActiveCloudRun) {
       setCloudOpen(true);
       setCloudError('A cloud render is already running. Wait for it to finish or click Cancel first.');
@@ -1007,13 +1046,19 @@ export const RubikMosaicStudio: React.FC = () => {
             }}
             title="Fast parallel cloud render on GitHub Actions (keeps running even if laptop closes)"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
-              cloudOpen
-                ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
-                : 'bg-[#14171d] border-white/15 hover:border-sky-400/50 text-zinc-200'
+              hasActiveCloudRun
+                ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200 animate-pulse'
+                : cloudOpen
+                  ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                  : 'bg-[#14171d] border-white/15 hover:border-sky-400/50 text-zinc-200'
             }`}
           >
-            <Cloud className="w-3.5 h-3.5 text-sky-300" />
-            <span className="hidden sm:inline">Cloud Render</span>
+            <Cloud className={`w-3.5 h-3.5 ${hasActiveCloudRun ? 'text-emerald-300' : 'text-sky-300'}`} />
+            <span className="hidden sm:inline">
+              {hasActiveCloudRun
+                ? `Rendering ${Math.round(activeCloudRun?.progressPct ?? 0)}%`
+                : 'Cloud Render'}
+            </span>
           </button>
 
           {exportStatus.status === 'rendering' ? (
@@ -1082,21 +1127,25 @@ export const RubikMosaicStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startCloudRender()}
                 title={
-                  hasActiveCloudRun
-                    ? 'A cloud render is already running — wait for it to finish or cancel it first'
-                    : 'Start a new cloud render at full 10× parallel speed on GitHub Actions'
+                  cloudStatusChecking
+                    ? 'Checking GitHub for an active render...'
+                    : hasActiveCloudRun
+                      ? 'A cloud render is already running — wait for it to finish or cancel it first'
+                      : 'Start a new cloud render at full 10× parallel speed on GitHub Actions'
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold cursor-pointer"
               >
                 <Cloud className="w-3.5 h-3.5" />
                 {cloudBusy
                   ? 'Starting...'
-                  : hasActiveCloudRun
-                    ? 'Render in progress...'
-                    : 'Start Cloud Render'}
+                  : cloudStatusChecking
+                    ? 'Checking...'
+                    : hasActiveCloudRun
+                      ? 'Render in progress...'
+                      : 'Start Cloud Render'}
               </button>
               <button
                 type="button"
@@ -1121,9 +1170,9 @@ export const RubikMosaicStudio: React.FC = () => {
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startBlenderShorts('still')}
-                title="Render 1 dramatic 3D hero preview frame (~1–2 min)"
+                title="Render 3 storyboard 3D hero preview frames (~1–2 min)"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-[11px] cursor-pointer"
               >
                 <Box className="w-3 h-3" />
@@ -1131,7 +1180,7 @@ export const RubikMosaicStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startBlenderShorts('test5s')}
                 title="Render a fast 5-second animated Blender 3D Shorts test clip"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-50 disabled:cursor-not-allowed text-amber-100 border border-amber-400/35 font-semibold text-[11px] cursor-pointer"
@@ -1140,7 +1189,7 @@ export const RubikMosaicStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startBlenderShorts('full')}
                 title="Render full 9:16 Blender 3D Shorts MP4 with Alone BGM & SFX"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-50 disabled:cursor-not-allowed text-amber-100 border border-amber-400/35 font-semibold text-[11px] cursor-pointer"
@@ -1162,9 +1211,9 @@ export const RubikMosaicStudio: React.FC = () => {
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startBlenderLong('still')}
-                title="Render 1 ultra-realistic 16:9 POV preview with male hand placing cube (~1–2 min)"
+                title="Render 5 ultra-realistic 16:9 POV storyboard previews (~1–2 min)"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-bold text-[11px] cursor-pointer"
               >
                 <Monitor className="w-3 h-3" />
@@ -1172,7 +1221,7 @@ export const RubikMosaicStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startBlenderLong('test5s')}
                 title="Render a fast 6s 16:9 POV test: drop hook, gather left, male hand & centered reveal"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-100 border border-emerald-400/35 font-semibold text-[11px] cursor-pointer"
@@ -1181,7 +1230,7 @@ export const RubikMosaicStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={cloudBusy || hasActiveCloudRun}
+                disabled={startButtonsLocked}
                 onClick={() => void startBlenderLong('full')}
                 title="Render full 16:9 POV Blender 3D Long MP4 with real male hands & 10s end hold"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-100 border border-emerald-400/35 font-semibold text-[11px] cursor-pointer"
@@ -1402,8 +1451,7 @@ export const RubikMosaicStudio: React.FC = () => {
           {cloudStatus?.configured && cloudStatus.runs.length === 0 && !cloudStatus.message && (
             <div className="text-[11px] text-zinc-400">
               Connected to <strong className="text-zinc-200">{cloudStatus.repo}</strong> ({cloudStatus.branch}).
-              Choose <strong>4×</strong> or <strong>10×</strong> runners and click{' '}
-              <strong className="text-sky-300">Start Cloud Render</strong>.
+              Click <strong className="text-sky-300">Start Cloud Render</strong> or pick a Blender 3D mode to run at full <strong>10× Auto</strong> speed.
               (Note: Public repo jobs are publicly visible — avoid private personal photos.)
             </div>
           )}

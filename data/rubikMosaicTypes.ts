@@ -900,35 +900,36 @@ export function getRubikSceneLayout(
   if (orientation === 'vertical') {
     const canvasW = 720;
     const canvasH = 1280;
-    const maxBoardW = Math.min(540, canvasW - 96 - border * 2);
-    const maxBoardH = 440;
-    let cubeSize = Math.floor(Math.min(maxBoardW / safeCols, maxBoardH / safeRows));
-    cubeSize = Math.max(18, Math.min(82, cubeSize));
+    // Reference-style vertical 9:16 layout:
+    // Top: exact frameInner-sized cropped reference photo | Bottom: dead-center black-bordered mosaic frame
+    const maxInnerW = Math.min(520, canvasW - 116 - border * 2);
+    const maxInnerH = 440;
+    let cubeSize = Math.floor(Math.min(maxInnerW / safeCols, maxInnerH / safeRows));
+    cubeSize = Math.max(18, Math.min(72, cubeSize));
 
-    let pileGap = Math.min(rawGap, Math.max(2, Math.floor((canvasW - 84 - safeCols * cubeSize) / Math.max(1, safeCols - 1))));
     let innerW = safeCols * cubeSize;
     let innerH = safeRows * cubeSize;
-    let pileW = innerW + (safeCols - 1) * pileGap;
-    let pileH = innerH + (safeRows - 1) * pileGap;
+    let fw = innerW + border * 2;
+    let fh = innerH + border * 2;
+    const midGap = 38;
+    const safeTopBottom = 104; // clean breathing room for "CLOSE YOUR" / "EYES 90%" on white backdrop
+    const maxStackH = canvasH - safeTopBottom * 2;
 
-    const maxTotalH = canvasH - 110;
-    if (pileH + border * 2 + innerH + 90 > maxTotalH) {
-      const shrink = (maxTotalH - border * 2 - 90) / (pileH + innerH);
+    if (innerH + midGap + fh > maxStackH) {
+      const shrink = (maxStackH - midGap - border * 2) / (innerH * 2);
       cubeSize = Math.max(16, Math.floor(cubeSize * shrink));
-      pileGap = Math.max(2, Math.floor(pileGap * shrink));
       innerW = safeCols * cubeSize;
       innerH = safeRows * cubeSize;
-      pileW = innerW + (safeCols - 1) * pileGap;
-      pileH = innerH + (safeRows - 1) * pileGap;
+      fw = innerW + border * 2;
+      fh = innerH + border * 2;
     }
 
-    const fw = innerW + border * 2;
-    const fh = innerH + border * 2;
-    const midGap = Math.min(130, Math.max(72, Math.round(canvasH - pileH - fh - 100)));
-    const topY = Math.round((canvasH - (pileH + midGap + fh)) * 0.5);
+    const pileGap = 2;
+    const stackH = innerH + midGap + fh;
+    const refTopY = Math.round((canvasH - stackH) * 0.5);
     const fx = Math.round((canvasW - fw) * 0.5);
-    const fy = topY + pileH + midGap;
-    const pileX = Math.round((canvasW - pileW) * 0.5);
+    const fy = refTopY + innerH + midGap;
+    const refX = Math.round((canvasW - innerW) * 0.5);
 
     return {
       canvasW,
@@ -938,8 +939,9 @@ export function getRubikSceneLayout(
       pileGap,
       frameOuter: { x: fx, y: fy, width: fw, height: fh },
       frameInner: { x: fx + border, y: fy + border, width: innerW, height: innerH },
-      pileRect: { x: pileX, y: topY, width: pileW, height: pileH },
-      stageCenter: { x: canvasW * 0.5, y: topY + pileH + midGap * 0.5 },
+      // On vertical Shorts, pileRect defines the exact same-size cropped reference photo card slot!
+      pileRect: { x: refX, y: refTopY, width: innerW, height: innerH },
+      stageCenter: { x: canvasW * 0.5, y: fy + fh * 0.5 },
     };
   }
 
@@ -998,12 +1000,44 @@ export function getRubikSceneLayout(
   };
 }
 
+/**
+ * Exact clockwise concentric spiral order from outermost border ring inward to the center cube(s).
+ * Used for viral 9:16 Shorts reveals so the portrait closes in toward the face at the very end!
+ */
+export function computeSpiralRingOrder(cols: number, rows: number): number[] {
+  const order: number[] = [];
+  let top = 0;
+  let bottom = rows - 1;
+  let left = 0;
+  let right = cols - 1;
+
+  while (top <= bottom && left <= right) {
+    for (let c = left; c <= right; c++) order.push(top * cols + c);
+    top++;
+    for (let r = top; r <= bottom; r++) order.push(r * cols + right);
+    right--;
+    if (top <= bottom) {
+      for (let c = right; c >= left; c--) order.push(bottom * cols + c);
+      bottom--;
+    }
+    if (left <= right) {
+      for (let r = bottom; r >= top; r--) order.push(r * cols + left);
+      left++;
+    }
+  }
+  return order;
+}
+
 export function computeMosaicSolveOrder(
   cols: number,
   rows: number,
   scrambleSeed: number,
-  cubeStickers?: ReadonlyArray<ReadonlyArray<RubikColorKey>>
+  cubeStickers?: ReadonlyArray<ReadonlyArray<RubikColorKey>>,
+  orientation?: RubikOrientation
 ): number[] {
+  if (orientation === 'vertical') {
+    return computeSpiralRingOrder(cols, rows);
+  }
   const count = cols * rows;
   const rng = createSeededRng(scrambleSeed ^ 0x3c6ef372);
 

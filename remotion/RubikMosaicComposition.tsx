@@ -342,7 +342,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
       contrast,
       imageZoom,
     });
-    const solveOrder = computeMosaicSolveOrder(safeCols, safeRows, scrambleSeed, cubeStickers);
+    const solveOrder = computeMosaicSolveOrder(safeCols, safeRows, scrambleSeed, cubeStickers, orientation);
     const pileToSlot = computePileToSlotMapping(totalCubes, scrambleSeed);
     const plans = cubeStickers.map((stickers, slotIdx) => {
       const r = Math.floor(slotIdx / safeCols);
@@ -365,6 +365,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     contrast,
     imageZoom,
     solvePace,
+    orientation,
   ]);
 
   const { plans, schedule, pileToSlot } = mosaicData;
@@ -1009,12 +1010,13 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
   const textK = easeOutCubic(
     Math.max(0, Math.min(1, (timeSec - (outroStartSec + 0.35)) / 0.70))
   );
+  const isVerticalShorts = orientation === 'vertical';
   const frameCenterX = frameOuter.x + fw * 0.5;
   const frameCenterY = frameOuter.y + fh * 0.5;
-  const outroShiftX = (canvasW * 0.5 - frameCenterX) * outroK;
-  const outroShiftY = (canvasH * 0.5 - frameCenterY) * outroK;
+  const outroShiftX = isVerticalShorts ? 0 : (canvasW * 0.5 - frameCenterX) * outroK;
+  const outroShiftY = isVerticalShorts ? 0 : (canvasH * 0.5 - frameCenterY) * outroK;
   const maxOutroScale = Math.min((canvasW * 0.56) / fw, (canvasH * 0.84) / fh);
-  const outroScale = lerp(1.0, Math.min(1.08, maxOutroScale), outroK);
+  const outroScale = isVerticalShorts ? 1.0 : lerp(1.0, Math.min(1.08, maxOutroScale), outroK);
 
   const centeredFrameHalfW = (fw * outroScale) * 0.5;
   const leftTextCenterX = Math.max(120, (canvasW * 0.5 - centeredFrameHalfW) * 0.5);
@@ -1090,7 +1092,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: isMarble ? '#08090b' : '#1d140c',
+        backgroundColor: isVerticalShorts ? '#F2F3F5' : isMarble ? '#08090b' : '#1d140c',
         overflow: 'hidden',
         fontFamily: `"${jakartaFamily}", system-ui, sans-serif`,
       }}
@@ -1099,37 +1101,50 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
         style={{
           position: 'absolute',
           inset: 0,
-          filter: isMarble ? 'brightness(1.04) contrast(1.04)' : lightPreset.cameraFilter,
+          filter: isVerticalShorts ? 'none' : isMarble ? 'brightness(1.04) contrast(1.04)' : lightPreset.cameraFilter,
           transformOrigin: 'center center',
           transform: `translate3d(${camX.toFixed(2)}px, ${camY.toFixed(2)}px, 0) scale(${camScale.toFixed(4)})`,
         }}
       >
-        {/* 1. Background Surface: Black Marble with White Veins OR Warm Oak */}
-        <Img
-          src={bgSrc}
-          style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
-            objectFit: 'cover',
-          }}
-        />
+        {/* 1. Background Surface: Crisp off-white studio for 9:16 Shorts squint illusion, OR marble/oak for 16:9 */}
+        {isVerticalShorts ? (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background:
+                'radial-gradient(circle at 50% 44%, #FFFFFF 0%, #F4F5F7 58%, #E6E8EC 100%)',
+            }}
+          />
+        ) : (
+          <Img
+            src={bgSrc}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+            }}
+          />
+        )}
 
         {/* Soft overhead gallery spotlight over center solving stage */}
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            background: isMarble
-              ? `radial-gradient(ellipse 62% 58% at ${((stageCenter.x / canvasW) * 100).toFixed(1)}% ${((stageCenter.y / canvasH) * 100).toFixed(1)}%, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0) 70%)`
-              : `radial-gradient(ellipse 68% 62% at ${((stageCenter.x / canvasW) * 100).toFixed(1)}% ${((stageCenter.y / canvasH) * 100).toFixed(1)}%, rgba(255, 232, 194, 0.14) 0%, rgba(255, 224, 178, 0) 72%)`,
-            pointerEvents: 'none',
-          }}
-        />
+        {!isVerticalShorts && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background: isMarble
+                ? `radial-gradient(ellipse 62% 58% at ${((stageCenter.x / canvasW) * 100).toFixed(1)}% ${((stageCenter.y / canvasH) * 100).toFixed(1)}%, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0) 70%)`
+                : `radial-gradient(ellipse 68% 62% at ${((stageCenter.x / canvasW) * 100).toFixed(1)}% ${((stageCenter.y / canvasH) * 100).toFixed(1)}%, rgba(255, 232, 194, 0.14) 0%, rgba(255, 224, 178, 0) 72%)`,
+              pointerEvents: 'none',
+            }}
+          />
+        )}
 
-        {/* 2. INTRO HOOK: Falling & scattering cubes across whole table -> smoothly sliding left */}
-        {isIntroScatterActive && (
+        {/* 2. INTRO HOOK (16:9 Long only): Falling & scattering cubes -> sliding left */}
+        {!isVerticalShorts && isIntroScatterActive && (
           <canvas
             ref={introCanvasRef}
             width={Math.round(canvasW * INTRO_DPR)}
@@ -1145,31 +1160,63 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           />
         )}
 
-        {/* 2b. LEFT SIDE: All 100 STRAIGHT 6×6 (or 3×3) Cubes with Clear Gap Spacing (NO ghost grid outlines!) */}
-        <div
-          style={{
-            position: 'absolute',
-            left: pileRect.x - 20,
-            top: pileRect.y - 20,
-            width: pileRect.width + 40,
-            height: pileRect.height + 40,
-            opacity: isIntroScatterActive ? 0 : lerp(1, 0, Math.min(1, outroK * 1.4)),
-            pointerEvents: 'none',
-          }}
-        >
-          <canvas
-            ref={leftCanvasRef}
-            width={Math.round((pileRect.width + 40) * PILE_DPR)}
-            height={Math.round((pileRect.height + 40) * PILE_DPR)}
+        {/* 2b. TOP (9:16 Shorts): EXACT frameInner-sized cropped reference photo card */}
+        {isVerticalShorts && (
+          <div
             style={{
-              display: 'block',
-              width: '100%',
-              height: '100%',
+              position: 'absolute',
+              left: pileRect.x,
+              top: pileRect.y,
+              width: pileRect.width,
+              height: pileRect.height,
+              overflow: 'hidden',
+              borderRadius: 6,
+              backgroundColor: '#FFFFFF',
+              border: '3px solid #15171B',
+              boxShadow: '0 14px 36px rgba(0, 0, 0, 0.14), 0 3px 10px rgba(0, 0, 0, 0.10)',
             }}
-          />
-        </div>
+          >
+            <Img
+              src={resolvedArtworkSrc}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                objectPosition: 'center center',
+                transform: `scale(${Math.max(1, Math.min(1.6, Number(imageZoom) || 1)).toFixed(3)})`,
+                transformOrigin: 'center center',
+              }}
+            />
+          </div>
+        )}
 
-        {/* 3. RIGHT SIDE: DEEP RAISED SHADOWBOX FRAME (REAL TEXTURED MARBLE BORDERS, ZERO OUTER SHADOW!) */}
+        {/* 2c. LEFT SIDE (16:9 Long only): Waiting supply pile */}
+        {!isVerticalShorts && (
+          <div
+            style={{
+              position: 'absolute',
+              left: pileRect.x - 20,
+              top: pileRect.y - 20,
+              width: pileRect.width + 40,
+              height: pileRect.height + 40,
+              opacity: isIntroScatterActive ? 0 : lerp(1, 0, Math.min(1, outroK * 1.4)),
+              pointerEvents: 'none',
+            }}
+          >
+            <canvas
+              ref={leftCanvasRef}
+              width={Math.round((pileRect.width + 40) * PILE_DPR)}
+              height={Math.round((pileRect.height + 40) * PILE_DPR)}
+              style={{
+                display: 'block',
+                width: '100%',
+                height: '100%',
+              }}
+            />
+          </div>
+        )}
+
+        {/* 3. MOSAIC SHADOWBOX FRAME (centered on 9:16 Shorts with crisp shadow on white studio!) */}
         <div
           style={{
             position: 'absolute',
@@ -1177,6 +1224,9 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
             top: frameOuter.y,
             width: fw,
             height: fh,
+            boxShadow: isVerticalShorts
+              ? '0 22px 48px rgba(0, 0, 0, 0.22), 0 6px 14px rgba(0, 0, 0, 0.14)'
+              : undefined,
             transformOrigin: 'center center',
             transform: `translate3d(${outroShiftX.toFixed(2)}px, ${outroShiftY.toFixed(2)}px, 0) scale(${outroScale.toFixed(4)})`,
           }}
@@ -1446,91 +1496,123 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           </svg>
         </div>
 
-        {/* 4. OUTRO REVEAL TYPOGRAPHY: "CLOSE / YOUR" (Left, White) & "EYES / 90%" (Right, Red 90%!) */}
+        {/* 4. OUTRO REVEAL TYPOGRAPHY: Crisp dark charcoal + red on white 9:16 Shorts backdrop; white + red on 16:9 */}
         {textK > 0.005 && (
           <>
             <div
               style={{
                 position: 'absolute',
-                left: orientation === 'vertical' ? canvasW * 0.5 : leftTextCenterX,
-                top: orientation === 'vertical' ? canvasH * 0.08 : canvasH * 0.5,
-                transform:
-                  orientation === 'vertical'
-                    ? `translate(-50%, ${((1 - textK) * -18).toFixed(1)}px)`
-                    : `translate(-50%, -50%) translateX(${((1 - textK) * -28).toFixed(1)}px)`,
+                left: isVerticalShorts ? canvasW * 0.5 : leftTextCenterX,
+                top: isVerticalShorts ? 24 : canvasH * 0.5,
+                transform: isVerticalShorts
+                  ? `translate(-50%, ${((1 - textK) * -14).toFixed(1)}px)`
+                  : `translate(-50%, -50%) translateX(${((1 - textK) * -28).toFixed(1)}px)`,
                 opacity: textK,
                 textAlign: 'center',
-                lineHeight: 0.92,
+                lineHeight: 0.96,
                 pointerEvents: 'none',
                 zIndex: 85,
               }}
             >
-              <div
-                style={{
-                  fontSize: orientation === 'vertical' ? 42 : 66,
-                  fontWeight: 900,
-                  letterSpacing: '0.04em',
-                  color: '#FFFFFF',
-                  textShadow: '0 8px 28px rgba(0,0,0,0.92), 0 2px 6px rgba(0,0,0,0.85)',
-                  textTransform: 'uppercase',
-                }}
-              >
-                CLOSE
-              </div>
-              <div
-                style={{
-                  fontSize: orientation === 'vertical' ? 58 : 88,
-                  fontWeight: 900,
-                  letterSpacing: '0.03em',
-                  color: '#FFFFFF',
-                  textShadow: '0 10px 32px rgba(0,0,0,0.95), 0 2px 8px rgba(0,0,0,0.88)',
-                  textTransform: 'uppercase',
-                }}
-              >
-                YOUR
-              </div>
+              {isVerticalShorts ? (
+                <div
+                  style={{
+                    fontSize: 52,
+                    fontWeight: 900,
+                    letterSpacing: '0.05em',
+                    color: '#14161A',
+                    textTransform: 'uppercase',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  CLOSE YOUR
+                </div>
+              ) : (
+                <>
+                  <div
+                    style={{
+                      fontSize: 66,
+                      fontWeight: 900,
+                      letterSpacing: '0.04em',
+                      color: '#FFFFFF',
+                      textShadow: '0 8px 28px rgba(0,0,0,0.92), 0 2px 6px rgba(0,0,0,0.85)',
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    CLOSE
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 88,
+                      fontWeight: 900,
+                      letterSpacing: '0.03em',
+                      color: '#FFFFFF',
+                      textShadow: '0 10px 32px rgba(0,0,0,0.95), 0 2px 8px rgba(0,0,0,0.88)',
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    YOUR
+                  </div>
+                </>
+              )}
             </div>
 
             <div
               style={{
                 position: 'absolute',
-                left: orientation === 'vertical' ? canvasW * 0.5 : rightTextCenterX,
-                top: orientation === 'vertical' ? canvasH * 0.92 : canvasH * 0.5,
-                transform:
-                  orientation === 'vertical'
-                    ? `translate(-50%, calc(-100% + ${((1 - textK) * 18).toFixed(1)}px))`
-                    : `translate(-50%, -50%) translateX(${((1 - textK) * 28).toFixed(1)}px)`,
+                left: isVerticalShorts ? canvasW * 0.5 : rightTextCenterX,
+                top: isVerticalShorts ? canvasH - 24 : canvasH * 0.5,
+                transform: isVerticalShorts
+                  ? `translate(-50%, calc(-100% + ${((1 - textK) * 14).toFixed(1)}px))`
+                  : `translate(-50%, -50%) translateX(${((1 - textK) * 28).toFixed(1)}px)`,
                 opacity: textK,
                 textAlign: 'center',
-                lineHeight: 0.92,
+                lineHeight: 0.96,
                 pointerEvents: 'none',
                 zIndex: 85,
               }}
             >
-              <div
-                style={{
-                  fontSize: orientation === 'vertical' ? 42 : 66,
-                  fontWeight: 900,
-                  letterSpacing: '0.04em',
-                  color: '#FFFFFF',
-                  textShadow: '0 8px 28px rgba(0,0,0,0.92), 0 2px 6px rgba(0,0,0,0.85)',
-                  textTransform: 'uppercase',
-                }}
-              >
-                EYES
-              </div>
-              <div
-                style={{
-                  fontSize: orientation === 'vertical' ? 62 : 96,
-                  fontWeight: 900,
-                  letterSpacing: '0.02em',
-                  color: '#FF2436',
-                  textShadow: '0 10px 34px rgba(255,36,54,0.38), 0 4px 12px rgba(0,0,0,0.95)',
-                  textTransform: 'uppercase',
-                }}
-              >
-                90%
-              </div>
+              {isVerticalShorts ? (
+                <div
+                  style={{
+                    fontSize: 56,
+                    fontWeight: 900,
+                    letterSpacing: '0.04em',
+                    color: '#14161A',
+                    textTransform: 'uppercase',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  EYES <span style={{ color: '#FF2436' }}>90%</span>
+                </div>
+              ) : (
+                <>
+                  <div
+                    style={{
+                      fontSize: 66,
+                      fontWeight: 900,
+                      letterSpacing: '0.04em',
+                      color: '#FFFFFF',
+                      textShadow: '0 8px 28px rgba(0,0,0,0.92), 0 2px 6px rgba(0,0,0,0.85)',
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    EYES
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 96,
+                      fontWeight: 900,
+                      letterSpacing: '0.02em',
+                      color: '#FF2436',
+                      textShadow: '0 10px 34px rgba(255,36,54,0.38), 0 4px 12px rgba(0,0,0,0.95)',
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    90%
+                  </div>
+                </>
+              )}
             </div>
           </>
         )}
