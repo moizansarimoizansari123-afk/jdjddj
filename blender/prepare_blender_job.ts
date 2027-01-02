@@ -428,15 +428,15 @@ async function main(): Promise<void> {
   const solveOrder = buildSolveOrder(cols, rows, Number(cfg.scrambleSeed) || 583917, isLong);
   const nCubes = cols * rows;
 
-  // Real chunky 3D Rubik's cube proportions (sharp precision speedcube feel, zero flat coaster look!)
+  // Real chunky 3D Rubik's cube proportions (razor-sharp seamless speedcube look on Shorts!)
   const cubeSize = 0.91;
-  const cubeGap = isLong ? 0.009 : 0.014;
+  const cubeGap = isLong ? 0.009 : 0.007;
   const cubeHeight = 0.86;
   const pitch = cubeSize + cubeGap;
   const boardW = cols * pitch + cubeGap;
   const boardH = rows * pitch + cubeGap;
-  const frameThick = 0.54;
-  const frameH = Number((cubeHeight + 0.08).toFixed(3));
+  const frameThick = isLong ? 0.54 : 0.44;
+  const frameH = Number((cubeHeight + (isLong ? 0.08 : 0.14)).toFixed(3));
 
   // Timing schedule
   let dropStartSec = 0;
@@ -474,17 +474,17 @@ async function main(): Promise<void> {
     }
   } else {
     if (isTest) {
-      // Ultra-snappy 5.0s Shorts test showing crisp spiral ring snapping & instant reveal
+      // Snappy 5.6s Shorts test showing center-emerge spiral ring -> final center cube 3D solve -> lock!
       introEndSec = 0.15;
-      solveDurationSec = 3.25;
+      solveDurationSec = 3.9;
       outroPullbackSec = 0.25;
-      outroHoldSec = 1.35;
+      outroHoldSec = 1.3;
     } else {
-      // Fast, viral ~26s Shorts total! Frame already built from frame 1 -> crisp solved cubes snap in outer->inner->center!
+      // Viral ~28s Shorts total: center-emerge spiral -> 2.15s dramatic hero cube solve in dead center -> reveal hold!
       introEndSec = 0.25;
-      solveDurationSec = 20.5;
+      solveDurationSec = 22.2;
       outroPullbackSec = 0.35;
-      outroHoldSec = 5.4;
+      outroHoldSec = 5.2;
     }
   }
 
@@ -608,17 +608,27 @@ async function main(): Promise<void> {
       };
     }
 
-    // Shorts (9:16) — exact spiral-in Outer->Inner->Center zero-hand reveal with suspense pause on final cube!
-    const frac = nCubes > 1 ? orderIdx / (nCubes - 1) : 0;
+    // Shorts (9:16) — exact center-emerge spiral-in Outer->Inner + final center cube 3D solve & lock!
     const isFinalCube = orderIdx === nCubes - 1;
-    const suspenseShift = isFinalCube ? 0.35 : 0;
-    const startSec = Number((introEndSec + frac * Math.max(0.1, solveDurationSec - flightDur * 0.75 - 0.35) + suspenseShift).toFixed(3));
-    const landSec = Number(Math.min(solveEndSec, startSec + flightDur).toFixed(3));
+    const finalHeroDur = isTest ? 1.05 : 2.15;
+    const spiralSpan = Math.max(0.5, solveDurationSec - finalHeroDur);
+    let startSec: number;
+    let landSec: number;
+    if (isFinalCube) {
+      startSec = Number((introEndSec + spiralSpan - 0.08).toFixed(3));
+      landSec = Number(solveEndSec.toFixed(3));
+    } else {
+      const denom = Math.max(1, nCubes - 2);
+      const frac = nCubes > 2 ? orderIdx / denom : 0;
+      const cubeFlight = isTest ? 0.30 : 0.48;
+      startSec = Number((introEndSec + frac * Math.max(0.15, spiralSpan - cubeFlight * 0.72)).toFixed(3));
+      landSec = Number(Math.min(introEndSec + spiralSpan, startSec + cubeFlight).toFixed(3));
+    }
     const angle = (orderIdx / Math.max(1, nCubes)) * Math.PI * 2;
     const dist = Math.max(boardW, boardH) * 0.82;
     const scatterX = Number((Math.cos(angle) * dist).toFixed(3));
     const scatterY = Number((Math.sin(angle) * dist).toFixed(3));
-    const scatterRotZ = Number(((rand() - 0.5) * 0.55).toFixed(3));
+    const scatterRotZ = Number(((rand() - 0.5) * 0.42).toFixed(3));
 
     return {
       slotIndex,
@@ -632,6 +642,7 @@ async function main(): Promise<void> {
       scatterY,
       scatterRotZ,
       isHandPick: false,
+      isFinalHero: isFinalCube,
       sideVariant: slotIndex % 4,
     };
   });

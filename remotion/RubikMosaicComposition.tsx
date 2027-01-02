@@ -469,10 +469,96 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     return { completedSlots, pickedPileSlots, activeTiming, activeSnaps };
   }, [schedule, timeSec]);
 
-  // Active hero cube: DEAD-STRAIGHT (NO tilt, NO 360° spin!) at all phases!
-  // Skipped on 9:16 Shorts where already-solved cubes snap straight into the frame.
+  // Active hero cube:
+  // - On 16:9 Long: lifts from left pile -> solves dead-straight on stage -> seats in frame.
+  // - On 9:16 Shorts: used exclusively for the VERY FINAL CENTER CUBE so it rises bold in dead center,
+  //   performs crisp 3D Rubik's slice-turn solving moves, and slams flush to finish the portrait!
   const activeHero = useMemo(() => {
-    if (isVerticalShorts) return null;
+    if (isVerticalShorts) {
+      const finalCt = schedule.cubes[schedule.cubes.length - 1];
+      if (!finalCt || timeSec < finalCt.startSec || timeSec >= finalCt.endSec) return null;
+      const plan = plans[finalCt.slotIndex];
+      if (!plan) return null;
+
+      const destX = frameInner.x + plan.col * cubeSize + cubeSize * 0.5;
+      const destY = frameInner.y + plan.row * cubeSize + cubeSize * 0.5;
+      const heroSize = cubeSize * 1.95;
+
+      let size = heroSize;
+      let lift = 1.0;
+      let rotX = -0.22;
+      let rotY = 0.16;
+      let rotZ = 0;
+      let stateToDraw = plan.scrambledState;
+      let activeMove: (typeof plan.solveMoves)[number] | null = null;
+      let activeMoveProgress = 0;
+      let currentMoveIdx = -1;
+
+      if (timeSec < finalCt.liftEndSec) {
+        const k = easeOutCubic((timeSec - finalCt.startSec) / Math.max(0.01, finalCt.liftEndSec - finalCt.startSec));
+        size = lerp(cubeSize * 0.55, heroSize, k);
+        lift = k;
+        rotX = lerp(-0.34, -0.22, k);
+        rotY = lerp(0.26, 0.16, k);
+        stateToDraw = plan.scrambledState;
+      } else if (timeSec < finalCt.solveEndSec) {
+        size = heroSize;
+        lift = 1.0;
+        let completedMoves = 0;
+        for (let m = 0; m < finalCt.moveSegments.length; m++) {
+          const seg = finalCt.moveSegments[m];
+          if (timeSec >= seg.endSec) {
+            completedMoves = m + 1;
+          } else if (timeSec >= seg.startSec && timeSec < seg.endSec) {
+            currentMoveIdx = m;
+            const rawT = (timeSec - seg.startSec) / Math.max(0.01, seg.endSec - seg.startSec);
+            stateToDraw = plan.statesAfterMove[m] ?? plan.scrambledState;
+            activeMove = plan.solveMoves[m] ?? null;
+            activeMoveProgress = easeMagneticTurn(rawT);
+            break;
+          } else {
+            completedMoves = m;
+            currentMoveIdx = m - 1;
+            break;
+          }
+        }
+        if (!activeMove) {
+          stateToDraw = plan.statesAfterMove[completedMoves] ?? plan.statesAfterMove[plan.statesAfterMove.length - 1];
+        }
+      } else if (timeSec < finalCt.verifyEndSec) {
+        const vK = easeOutCubic((timeSec - finalCt.solveEndSec) / Math.max(0.01, finalCt.verifyEndSec - finalCt.solveEndSec));
+        size = lerp(heroSize, heroSize * 0.94, vK);
+        rotX = lerp(-0.22, 0, vK);
+        rotY = lerp(0.16, 0, vK);
+        lift = lerp(1.0, 0.72, vK);
+        stateToDraw = plan.statesAfterMove[plan.statesAfterMove.length - 1];
+      } else {
+        const pK = easeInOutCubic((timeSec - finalCt.verifyEndSec) / Math.max(0.01, finalCt.placeEndSec - finalCt.verifyEndSec));
+        size = lerp(heroSize * 0.94, cubeSize, Math.min(1, pK));
+        rotX = 0;
+        rotY = 0;
+        lift = lerp(0.72, 0.0, Math.min(1, pK));
+        stateToDraw = plan.statesAfterMove[plan.statesAfterMove.length - 1];
+      }
+
+      return {
+        orderIndex: finalCt.orderIndex,
+        slotIndex: finalCt.slotIndex,
+        plan,
+        x: destX,
+        y: destY,
+        size,
+        lift,
+        rotX,
+        rotY,
+        rotZ,
+        stateToDraw,
+        activeMove,
+        activeMoveProgress,
+        currentMoveIdx,
+      };
+    }
+
     const ct = animState.activeTiming;
     if (!ct) return null;
     const plan = plans[ct.slotIndex];
@@ -949,70 +1035,88 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     }
 
     if (isVerticalShorts && animState.activeSnaps.length > 0) {
+      const originX = frameInner.width * 0.5;
+      const originY = frameInner.height * 0.5;
+
       for (const ct of animState.activeSnaps) {
+        const isFinal = ct.orderIndex === schedule.cubes.length - 1;
+        if (isFinal) continue; // Rendered via real 3D slice-turning heroCanvasRef!
         const plan = plans[ct.slotIndex];
         if (!plan) continue;
         const dur = Math.max(0.01, ct.endSec - ct.startSec);
         const rawT = Math.max(0, Math.min(1, (timeSec - ct.startSec) / dur));
-        const isFinal = ct.orderIndex === schedule.cubes.length - 1;
 
+        const destX = plan.col * cubeSize + cubeSize * 0.5;
+        const destY = plan.row * cubeSize + cubeSize * 0.5;
+
+        let cx = originX;
+        let cy = originY;
         let scale = 1;
         let lift = 0;
         let rot = 0;
         let alpha = 1;
+        const dirSign = ct.orderIndex % 2 === 0 ? 1 : -1;
 
-        if (rawT < 0.72) {
-          const k = easeOutCubic(rawT / 0.72);
-          lift = (1 - k) * (isFinal ? 1.45 : 1.0);
-          scale = lerp(isFinal ? 1.56 : 1.38, 1.0, k);
-          const dirSign = (ct.orderIndex % 2 === 0 ? 1 : -1);
-          rot = (1 - k) * dirSign * (isFinal ? 0.085 : 0.048);
-          alpha = Math.min(1, rawT / 0.14);
+        if (rawT < 0.22) {
+          // Emerge cleanly upward out of the dead-center opening (zero side wall clipping!)
+          const k = easeOutCubic(rawT / 0.22);
+          cx = originX;
+          cy = originY + (1 - k) * cubeSize * 0.45;
+          lift = k * 1.15;
+          scale = lerp(0.58, 1.24, k);
+          rot = dirSign * lerp(0.24, 0.14, k);
+          alpha = Math.min(1, rawT / 0.10);
+        } else if (rawT < 0.78) {
+          // Glide smoothly outward in a crisp arc over the placed ring straight to destination slot!
+          const g = easeInOutCubic((rawT - 0.22) / 0.56);
+          cx = lerp(originX, destX, g);
+          cy = lerp(originY, destY, g) - Math.sin(g * Math.PI) * cubeSize * 0.55;
+          lift = lerp(1.15, 0.18, g);
+          scale = lerp(1.24, 1.03, g);
+          rot = dirSign * lerp(0.14, 0.0, g);
         } else {
-          // Crisp magnetic settle micro-bounce when locking into slot
-          const b = (rawT - 0.72) / 0.28;
-          scale = 1 + Math.sin(b * Math.PI) * (isFinal ? 0.085 : 0.045);
-          lift = 0;
+          // Crisp magnetic drop & micro-bounce seat flush in slot!
+          const b = (rawT - 0.78) / 0.22;
+          cx = destX;
+          cy = destY;
+          lift = (1 - b) * 0.18;
+          scale = 1 + Math.sin(b * Math.PI) * 0.045;
           rot = 0;
         }
-
-        const cx = plan.col * cubeSize + cubeSize * 0.5;
-        const cy = plan.row * cubeSize + cubeSize * 0.5;
-        const dropOffsetY = -lift * cubeSize * 0.36;
 
         ctx.save();
         ctx.globalAlpha = alpha;
 
-        // Soft directional contact shadow tightening as cube snaps home
+        // Soft directional contact shadow floating cleanly below the airborne cube
         if (lift > 0.01) {
           ctx.save();
-          ctx.translate(cx + lift * 4.5, cy + lift * 7.5);
+          ctx.translate(cx + lift * 4.5, cy + lift * 8.5);
           ctx.rotate(rot);
-          ctx.fillStyle = `rgba(0, 0, 0, ${(0.28 + (1 - Math.min(1, lift)) * 0.22).toFixed(3)})`;
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.38)';
-          ctx.shadowBlur = 4 + lift * 10;
-          const shSize = cubeSize * (0.98 + lift * 0.06);
+          ctx.fillStyle = `rgba(0, 0, 0, ${(0.24 + (1 - Math.min(1, lift)) * 0.26).toFixed(3)})`;
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+          ctx.shadowBlur = 4 + lift * 12;
+          const shSize = cubeSize * (0.94 + lift * 0.08);
           ctx.beginPath();
-          ctx.roundRect(-shSize * 0.5, -shSize * 0.5, shSize, shSize, Math.max(2, cubeSize * 0.06));
+          ctx.roundRect(-shSize * 0.5, -shSize * 0.5, shSize, shSize, Math.max(2, cubeSize * 0.05));
           ctx.fill();
           ctx.restore();
         }
 
-        // Draw solved cube face snapping downward into the black frame
-        ctx.translate(cx, cy + dropOffsetY);
+        ctx.translate(cx, cy - lift * cubeSize * 0.22);
         ctx.rotate(rot);
         ctx.scale(scale, scale);
 
-        // Thin solid black ABS lower edge showing real cube thickness mid-drop
-        if (lift > 0.02) {
-          ctx.fillStyle = '#0c0d10';
+        // Crisp dark ABS side wall thickness showing sharp 3D Rubik's cube body while flying!
+        if (lift > 0.04) {
+          const wallDrop = Math.max(2.2, lift * cubeSize * 0.16);
+          ctx.fillStyle = '#090a0d';
           ctx.beginPath();
           ctx.roundRect(
-            -cubeSize * 0.5 + 0.3,
-            -cubeSize * 0.5 + 2.2,
-            cubeSize - 0.6,
-            cubeSize - 0.3,
-            Math.max(1.5, cubeSize * 0.04)
+            -cubeSize * 0.5,
+            -cubeSize * 0.5 + wallDrop,
+            cubeSize,
+            cubeSize,
+            Math.max(1.2, cubeSize * 0.03)
           );
           ctx.fill();
         }
@@ -1068,17 +1172,17 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
       cx: activeHero.x,
       cy: activeHero.y,
       size: activeHero.size,
-      rotX: 0, // Strictly straight — ZERO tilt!
-      rotY: 0, // Strictly straight — ZERO 360° spin!
-      rotZ: 0,
+      rotX: 'rotX' in activeHero ? Number(activeHero.rotX) : 0,
+      rotY: 'rotY' in activeHero ? Number(activeHero.rotY) : 0,
+      rotZ: 'rotZ' in activeHero ? Number(activeHero.rotZ) : 0,
       activeMove: activeHero.activeMove,
       activeMoveProgress: activeHero.activeMoveProgress,
-      perspectiveDist: 4.1, // Rich subtle perspective depth while turning slices straight-on!
+      perspectiveDist: isVerticalShorts ? 3.5 : 4.1,
       lift: activeHero.lift,
       drawShadow: true,
       gloss: 0.96,
     });
-  }, [activeHero, canvasW, canvasH]);
+  }, [activeHero, canvasW, canvasH, isVerticalShorts]);
 
   // Sequential deep marble shadowbox frame assembly (16:9 only; 9:16 Shorts starts 100% assembled!)
   const segProg = (start: number, end: number) =>
@@ -1161,21 +1265,30 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
     };
 
     if (isVerticalShorts) {
-      // Crisp magnetic snap click right as each solved spiral cube lands (punchier final center lock!)
+      // Crisp spiral snap clicks + real slice-turn clicks & slam lock on final center cube!
       for (let i = 0; i < schedule.cubes.length; i++) {
         const ct = schedule.cubes[i];
         const isFinal = i === schedule.cubes.length - 1;
         if ((ct.endSec + 1) * fps < frame - windowFrames || (ct.startSec - 1) * fps > frame + windowFrames) {
           continue;
         }
-        const snapTime = ct.startSec + (ct.endSec - ct.startSec) * 0.72;
-        addCue(
-          `s${i}-snap`,
-          snapTime,
-          isFinal ? 'lock' : i % 2 === 0 ? 'click' : 'pop',
-          isFinal ? 0.56 : 0.22 + (i % 3) * 0.03,
-          isFinal ? 0.42 : 0.16
-        );
+        if (isFinal) {
+          addCue('s-final-pop', ct.startSec + 0.04, 'pop', 0.28, 0.28);
+          for (let m = 0; m < ct.moveSegments.length; m++) {
+            const seg = ct.moveSegments[m];
+            addCue(`s-final-m${m}`, seg.startSec + (seg.endSec - seg.startSec) * 0.65, 'click', 0.34, 0.20);
+          }
+          addCue('s-final-lock', ct.placeEndSec - 0.02, 'lock', 0.62, 0.45);
+        } else {
+          const snapTime = ct.startSec + (ct.endSec - ct.startSec) * 0.78;
+          addCue(
+            `s${i}-snap`,
+            snapTime,
+            i % 2 === 0 ? 'click' : 'pop',
+            0.22 + (i % 3) * 0.03,
+            0.16
+          );
+        }
       }
       addCue('s-reveal', outroStartSec + 0.04, 'whoosh', 0.22, 0.55);
       return cues;
@@ -1289,7 +1402,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           />
         )}
 
-        {/* 2b. TOP (9:16 Shorts): Physical matte photographic print lying naturally on the white studio table */}
+        {/* 2b. TOP (9:16 Shorts): Physical matte photographic print tilted to match the 3D studio table */}
         {isVerticalShorts && (
           <div
             style={{
@@ -1301,6 +1414,8 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
               borderRadius: 2,
               backgroundColor: '#F3F2EE',
               padding: 0,
+              transformOrigin: 'center bottom',
+              transform: 'perspective(1120px) rotateX(13deg) scale(0.93)',
               boxShadow:
                 '0 18px 34px rgba(16, 18, 22, 0.14), 0 6px 12px rgba(16, 18, 22, 0.11), 0 1px 2px rgba(16, 18, 22, 0.18), 0 0 0 1px rgba(16, 18, 22, 0.18)',
             }}
@@ -1391,7 +1506,7 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
           </div>
         )}
 
-        {/* 3. MOSAIC SHADOWBOX FRAME (centered on 9:16 Shorts with crisp shadow on white studio!) */}
+        {/* 3. MOSAIC SHADOWBOX FRAME (tilted 3D perspective on 9:16 Shorts with visible front wall depth!) */}
         <div
           style={{
             position: 'absolute',
@@ -1400,12 +1515,32 @@ export const RubikMosaicComposition: React.FC<RubikMosaicCompositionProps> = ({
             width: fw,
             height: fh,
             boxShadow: isVerticalShorts
-              ? '0 22px 48px rgba(0, 0, 0, 0.22), 0 6px 14px rgba(0, 0, 0, 0.14)'
+              ? '0 32px 54px rgba(0, 0, 0, 0.24), 0 12px 22px rgba(0, 0, 0, 0.18)'
               : undefined,
             transformOrigin: 'center center',
-            transform: `translate3d(${outroShiftX.toFixed(2)}px, ${outroShiftY.toFixed(2)}px, 0) scale(${outroScale.toFixed(4)})`,
+            transform: isVerticalShorts
+              ? 'perspective(1120px) rotateX(13deg) scale(1.01)'
+              : `translate3d(${outroShiftX.toFixed(2)}px, ${outroShiftY.toFixed(2)}px, 0) scale(${outroScale.toFixed(4)})`,
           }}
         >
+          {/* Solid extruded 3D front shadowbox wall visible from tilted Shorts camera */}
+          {isVerticalShorts && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                top: fh - 2,
+                height: 24,
+                background:
+                  'linear-gradient(180deg, #16181E 0%, #090A0D 68%, #040507 100%)',
+                borderBottomLeftRadius: 3,
+                borderBottomRightRadius: 3,
+                boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.16)',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
           {/* Recessed Textured White Plaster/Ceramic Interior Tray — glides smoothly in from RIGHT */}
           <div
             style={{

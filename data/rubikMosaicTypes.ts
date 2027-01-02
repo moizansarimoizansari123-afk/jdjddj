@@ -900,28 +900,28 @@ export function getRubikSceneLayout(
   if (orientation === 'vertical') {
     const canvasW = 720;
     const canvasH = 1280;
-    // Reference-style vertical 9:16 layout:
-    // Top: exact frameInner-sized cropped reference photo | Bottom: dead-center black-bordered mosaic frame
-    const maxInnerW = Math.min(520, canvasW - 116 - border * 2);
-    const maxInnerH = 440;
+    // Bold enlarged 9:16 vertical layout matching tilted Blender 3D Shorts framing (~88% width!)
+    const shortsBorder = Math.max(18, Math.min(26, Math.round(border * 0.78)));
+    const maxInnerW = Math.min(604, canvasW - 52 - shortsBorder * 2);
+    const maxInnerH = 540;
     let cubeSize = Math.floor(Math.min(maxInnerW / safeCols, maxInnerH / safeRows));
-    cubeSize = Math.max(18, Math.min(72, cubeSize));
+    cubeSize = Math.max(18, Math.min(76, cubeSize));
 
     let innerW = safeCols * cubeSize;
     let innerH = safeRows * cubeSize;
-    let fw = innerW + border * 2;
-    let fh = innerH + border * 2;
-    const midGap = 38;
-    const safeTopBottom = 104; // clean breathing room for "CLOSE YOUR" / "EYES 90%" on white backdrop
+    let fw = innerW + shortsBorder * 2;
+    let fh = innerH + shortsBorder * 2;
+    const midGap = 34;
+    const safeTopBottom = 64; // crisp balanced breathing room for "CLOSE YOUR" / "EYES 90%"
     const maxStackH = canvasH - safeTopBottom * 2;
 
     if (innerH + midGap + fh > maxStackH) {
-      const shrink = (maxStackH - midGap - border * 2) / (innerH * 2);
+      const shrink = (maxStackH - midGap - shortsBorder * 2) / (innerH * 2);
       cubeSize = Math.max(16, Math.floor(cubeSize * shrink));
       innerW = safeCols * cubeSize;
       innerH = safeRows * cubeSize;
-      fw = innerW + border * 2;
-      fh = innerH + border * 2;
+      fw = innerW + shortsBorder * 2;
+      fh = innerH + shortsBorder * 2;
     }
 
     const pileGap = 2;
@@ -935,10 +935,10 @@ export function getRubikSceneLayout(
       canvasW,
       canvasH,
       cubeSize,
-      border,
+      border: shortsBorder,
       pileGap,
       frameOuter: { x: fx, y: fy, width: fw, height: fh },
-      frameInner: { x: fx + border, y: fy + border, width: innerW, height: innerH },
+      frameInner: { x: fx + shortsBorder, y: fy + shortsBorder, width: innerW, height: innerH },
       // On vertical Shorts, pileRect defines the exact same-size cropped reference photo card slot!
       pileRect: { x: refX, y: refTopY, width: innerW, height: innerH },
       stageCenter: { x: canvasW * 0.5, y: fy + fh * 0.5 },
@@ -1104,14 +1104,15 @@ export interface RubikSchedule {
 
 /**
  * Exact pacing parity with Blender 3D 9:16 Shorts (`blender/prepare_blender_job.ts`).
- * Frame is already assembled at 0:00 and solved cubes snap straight in (Outer -> Inner -> Center).
+ * Frame is assembled at 0:00, outer->inner cubes emerge from center, and the final center
+ * cube performs real 3D solving twists right in dead center before locking flush!
  */
 export const RUBIK_SHORTS_TIMING = {
   introEndSec: 0.25,
-  solveDurationSec: 20.5,
-  finalSuspenseSec: 0.35,
+  solveDurationSec: 22.2,
+  finalHeroDurSec: 2.15,
   outroPullbackSec: 0.35,
-  outroHoldSec: 5.4,
+  outroHoldSec: 5.2,
 } as const;
 
 export function buildRubikSchedule(
@@ -1130,34 +1131,65 @@ export function buildRubikSchedule(
       slotToPile[frameSlot] = pileSlot;
     });
 
-    const step = count > 1 ? RUBIK_SHORTS_TIMING.solveDurationSec / count : 0.28;
-    const snapDur = Math.max(0.24, Math.min(0.42, step * 1.55));
+    const spiralSpan = Math.max(0.8, RUBIK_SHORTS_TIMING.solveDurationSec - RUBIK_SHORTS_TIMING.finalHeroDurSec);
+    const cubeFlight = 0.44;
     const cubes: RubikCubeTiming[] = [];
-    let cursor = leadInSec;
 
     for (let i = 0; i < count; i++) {
       const slotIndex = solveOrder[i];
       const pileSlotIndex = slotToPile[slotIndex] ?? slotIndex;
       const isFinal = i === count - 1;
-      const startSec = cursor + (isFinal ? RUBIK_SHORTS_TIMING.finalSuspenseSec : 0);
-      const dropDur = isFinal ? Math.max(0.46, snapDur * 1.4) : snapDur;
-      const placeEndSec = startSec + dropDur * 0.78;
-      const endSec = startSec + dropDur;
 
-      cubes.push({
-        orderIndex: i,
-        slotIndex,
-        pileSlotIndex,
-        startSec,
-        liftEndSec: startSec,
-        moveSegments: [],
-        solveEndSec: startSec,
-        verifyEndSec: startSec,
-        placeEndSec,
-        endSec,
-      });
-
-      cursor = startSec + step;
+      if (isFinal) {
+        const startSec = leadInSec + spiralSpan - 0.08;
+        const liftEndSec = startSec + 0.28;
+        const mCount = Math.max(4, Math.min(5, moveCounts?.[slotIndex] ?? 5));
+        const solveSpan = RUBIK_SHORTS_TIMING.finalHeroDurSec * 0.66;
+        const mStep = solveSpan / mCount;
+        const moveSegments: RubikMoveSegment[] = [];
+        for (let m = 0; m < mCount; m++) {
+          moveSegments.push({
+            moveIndex: m,
+            startSec: liftEndSec + m * mStep,
+            endSec: liftEndSec + m * mStep + mStep * 0.86,
+            pauseAfterSec: mStep * 0.14,
+          });
+        }
+        const solveEndSec = liftEndSec + solveSpan;
+        const verifyEndSec = solveEndSec + 0.20;
+        const placeEndSec = leadInSec + RUBIK_SHORTS_TIMING.solveDurationSec;
+        const endSec = placeEndSec + 0.08;
+        cubes.push({
+          orderIndex: i,
+          slotIndex,
+          pileSlotIndex,
+          startSec,
+          liftEndSec,
+          moveSegments,
+          solveEndSec,
+          verifyEndSec,
+          placeEndSec,
+          endSec,
+        });
+      } else {
+        const denom = Math.max(1, count - 2);
+        const frac = count > 2 ? i / denom : 0;
+        const startSec = leadInSec + frac * Math.max(0.15, spiralSpan - cubeFlight * 0.72);
+        const endSec = Math.min(leadInSec + spiralSpan, startSec + cubeFlight);
+        const placeEndSec = startSec + (endSec - startSec) * 0.82;
+        cubes.push({
+          orderIndex: i,
+          slotIndex,
+          pileSlotIndex,
+          startSec,
+          liftEndSec: startSec,
+          moveSegments: [],
+          solveEndSec: startSec,
+          verifyEndSec: startSec,
+          placeEndSec,
+          endSec,
+        });
+      }
     }
 
     const faceCompleteSec = cubes.length > 0 ? cubes[cubes.length - 1].endSec : leadInSec;
@@ -1169,7 +1201,7 @@ export function buildRubikSchedule(
       leadInSec,
       faceCompleteSec,
       totalDurationSec,
-      avgSecPerCube: count > 0 ? (faceCompleteSec - leadInSec) / count : step,
+      avgSecPerCube: count > 0 ? (faceCompleteSec - leadInSec) / count : 0.22,
       cubes,
     };
   }

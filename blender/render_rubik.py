@@ -326,25 +326,25 @@ def create_rounded_box_mesh(name, sx, sy, sz, bevel_width, segments=2, profile=0
     bm.free()
     return mesh
 
-def build_master_cube_variants(cube_dim, cube_size, cube_height, abs_mat, sticker_cache, side_palette_hex, count=4):
+def build_master_cube_variants(cube_dim, cube_size, cube_height, abs_mat, sticker_cache, side_palette_hex, count=4, is_shorts=False):
     """
     Build ONE reusable ultra-sharp master 3D Rubik's cube body + real 6x6 (or 3x3)
     sticker grids on ALL 5 non-mosaic faces (Front, Back, Left, Right, Bottom)!
+    -> Razor-sharp speedcube corners (even sharper & tighter seam fill on 9:16 Shorts!).
     -> ZERO solid one-piece side slabs from ANY camera angle!
-    -> Shared across all 100 cubes (ultra-fast BVH build & crisp Cycles rendering!).
     """
-    body_bevel = cube_size * 0.015  # Razor-crisp real speedcube corners!
-    face_span = cube_size * 0.968
+    body_bevel = cube_size * (0.011 if is_shorts else 0.015)
+    face_span = cube_size * (0.978 if is_shorts else 0.968)
     cell_pitch = face_span / cube_dim
-    tile_w = cell_pitch * 0.922
-    tile_t = max(0.014, cube_size * 0.022)
-    tile_bevel = min(tile_t * 0.30, tile_w * 0.055)
+    tile_w = cell_pitch * (0.946 if is_shorts else 0.922)
+    tile_t = max(0.013, cube_size * (0.019 if is_shorts else 0.022))
+    tile_bevel = min(tile_t * (0.22 if is_shorts else 0.30), tile_w * (0.042 if is_shorts else 0.055))
     start_u = -((cube_dim - 1) * cell_pitch) / 2.0
 
     # Vertical grid pitch matches height proportionally so cubes look truly square & balanced!
-    h_span = cube_height * 0.968
+    h_span = cube_height * (0.976 if is_shorts else 0.968)
     h_pitch = h_span / cube_dim
-    tile_h = h_pitch * 0.922
+    tile_h = h_pitch * (0.944 if is_shorts else 0.922)
     start_v = -((cube_dim - 1) * h_pitch) / 2.0
 
     palette_mats = [make_sticker_material(hx, sticker_cache) for hx in side_palette_hex]
@@ -710,18 +710,20 @@ def setup_world_and_lighting(lighting_id, is_long):
         add_area_light("SparkleRimA", (-6.0, 10.5, 8.8), (0.0, 0.0, 0.4), 1200, (5.8, 1.1), rim_c, glossy_vis=True, spread_deg=72.0)
         add_area_light("SparkleRimB", (9.5, -8.5, 8.0), (1.0, 0.0, 0.4), 880, (5.2, 1.0), key_c, glossy_vis=True, spread_deg=72.0)
     else:
-        add_area_light("KeySoft", (-8.5, -6.5, 13.5), (0, 0, 0.4), 1600, (11.0, 11.0), key_c, glossy_vis=False, spread_deg=115.0)
-        add_area_light("FillSoft", (9.5, 4.0, 10.5), (0, 0, 0.4), 860, (12.0, 9.0), fill_c, glossy_vis=False, spread_deg=120.0)
-        add_area_light("SparkleRim", (0.0, 9.5, 8.8), (0, 0, 0.35), 1100, (7.6, 1.3), rim_c, glossy_vis=True, spread_deg=74.0)
+        # Luminous balanced gallery studio lighting for bright crisp white backdrop & sharp tile glints!
+        add_area_light("KeySoft", (-9.0, -7.5, 15.0), (0, 2.0, 0.4), 2200, (14.0, 14.0), key_c, glossy_vis=False, spread_deg=125.0)
+        add_area_light("FillSoft", (9.5, 1.5, 13.5), (0, 2.0, 0.4), 1550, (16.0, 14.0), fill_c, glossy_vis=False, spread_deg=130.0)
+        add_area_light("BackSweep", (0.0, 13.0, 14.5), (0, 8.5, 0.0), 2100, (22.0, 14.0), (1.0, 1.0, 1.0), glossy_vis=False, spread_deg=135.0)
+        add_area_light("SparkleRim", (0.0, 9.5, 9.2), (0, 0.0, 0.45), 1150, (8.5, 1.3), rim_c, glossy_vis=True, spread_deg=76.0)
 
 def make_white_studio_table_material():
     mat = bpy.data.materials.new("White_Gallery_Studio")
     mat.use_nodes = True
     nt = mat.node_tree
     bsdf = nt.nodes.get("Principled BSDF")
-    set_bsdf_input(bsdf, ["Base Color"], (0.86, 0.87, 0.89, 1.0))
+    set_bsdf_input(bsdf, ["Base Color"], (0.94, 0.95, 0.96, 1.0))
     set_bsdf_input(bsdf, ["Roughness"], 0.62)
-    set_bsdf_input(bsdf, ["Specular IOR Level", "Specular"], 0.35)
+    set_bsdf_input(bsdf, ["Specular IOR Level", "Specular"], 0.28)
     return mat
 
 def build_environment(scene_data, board_w, board_h, frame_thick, frame_h):
@@ -794,8 +796,8 @@ def build_environment(scene_data, board_w, board_h, frame_thick, frame_h):
     if use_white_shorts and ref_tex_path:
         img = load_image_safe(ref_tex_path)
         if img:
-            print_w = board_w
-            print_h = board_h
+            print_w = board_w * 0.98
+            print_h = board_h * 0.98
             print_gap = 1.05
             print_y = board_h * 0.5 + frame_thick + print_gap + print_h * 0.5
 
@@ -806,7 +808,7 @@ def build_environment(scene_data, board_w, board_h, frame_thick, frame_h):
             set_bsdf_input(mbsdf, ["Base Color"], (0.018, 0.020, 0.025, 1.0))
             set_bsdf_input(mbsdf, ["Roughness"], 0.42)
 
-            mount_mesh = create_rounded_box_mesh("RefPrintMountMesh", print_w + 0.16, print_h + 0.16, 0.075, 0.012, segments=2)
+            mount_mesh = create_rounded_box_mesh("RefPrintMountMesh", print_w + 0.14, print_h + 0.14, 0.075, 0.010, segments=2)
             mount_obj = bpy.data.objects.new("RefPrintMount", mount_mesh)
             mount_obj.location = (0.0, print_y, 0.038)
             mount_obj.data.materials.append(mount_mat)
@@ -922,20 +924,31 @@ def configure_cycles(scene, width, height, fps, samples):
 
 # ---------- ANIMATION HELPERS ----------
 
-def animate_cube_shorts(parent_obj, target_pos, start_f, land_f, sx, sy, srot, cube_height, is_still):
-    """Clean one-by-one solved-cube magnetic snap into exact spiral ring slot (zero table clutter!)."""
+def animate_cube_shorts(parent_obj, target_pos, start_f, land_f, sx, sy, srot, cube_height, is_still, is_hero=False):
+    """
+    Center-emerge spiral animation matching the Bengal Tiger viral Shorts flow:
+    Every cube rises cleanly from the dead-center opening (above the frame rim — zero side clipping!),
+    tilts to show sharp glossy colored 3D side faces, arcs smoothly into its outer->inner slot,
+    and snaps flush with crisp micro-squash settle!
+    """
     if is_still:
         parent_obj.location = target_pos
         parent_obj.rotation_euler = (0.0, 0.0, 0.0)
         parent_obj.scale = (1.0, 1.0, 1.0)
         return
     tx, ty, tz = target_pos
-    # Stay hidden until this exact cube's turn so the white studio surface stays spotless!
     hidden_scale = (0.001, 0.001, 0.001)
     spawn_f = max(1, start_f - 1)
-    spawn_pos = (tx * 1.08, ty * 1.08, tz + cube_height * 2.65)
-    parent_obj.location = spawn_pos
-    parent_obj.rotation_euler = (0.14, -0.10, srot * 0.35)
+    span_f = max(4, land_f - start_f)
+
+    # Spawn right inside the open center hole peeking up from below the tray surface!
+    origin_x, origin_y = 0.0, 0.0
+    emerge_z = tz + cube_height * 0.55
+    apex_z = tz + cube_height * 1.62
+    arrive_z = tz + cube_height * 1.08
+
+    parent_obj.location = (origin_x, origin_y, emerge_z - cube_height * 0.35)
+    parent_obj.rotation_euler = (0.28, -0.22, srot * 0.65)
     parent_obj.scale = hidden_scale
     parent_obj.keyframe_insert("location", frame=1)
     parent_obj.keyframe_insert("rotation_euler", frame=1)
@@ -945,29 +958,264 @@ def animate_cube_shorts(parent_obj, target_pos, start_f, land_f, sx, sy, srot, c
         parent_obj.keyframe_insert("rotation_euler", frame=spawn_f)
         parent_obj.keyframe_insert("scale", frame=spawn_f)
 
-    # Pop cleanly into existence and drop sharply straight into the black frame slot!
-    parent_obj.location = spawn_pos
-    parent_obj.scale = (0.86, 0.86, 0.86)
-    parent_obj.keyframe_insert("location", frame=start_f)
-    parent_obj.keyframe_insert("scale", frame=start_f)
+    # Pop up cleanly out of the center opening!
+    f_pop = start_f + max(1, int(span_f * 0.22))
+    parent_obj.location = (origin_x, origin_y, apex_z)
+    parent_obj.rotation_euler = (0.42, -0.34, srot * 0.52)
+    parent_obj.scale = (0.98, 0.98, 0.98)
+    parent_obj.keyframe_insert("location", frame=f_pop)
+    parent_obj.keyframe_insert("rotation_euler", frame=f_pop)
+    parent_obj.keyframe_insert("scale", frame=f_pop)
 
-    mid_f = max(start_f + 1, int((start_f + land_f) * 0.58))
-    parent_obj.location = (tx, ty, tz + cube_height * 0.85)
-    parent_obj.rotation_euler = (0.04, -0.03, srot * 0.08)
+    # Glide smoothly over the rim straight above destination slot (zero wall clipping!)
+    f_over = start_f + max(2, int(span_f * 0.72))
+    parent_obj.location = (tx, ty, arrive_z)
+    parent_obj.rotation_euler = (0.08, -0.06, srot * 0.12)
     parent_obj.scale = (1.02, 1.02, 1.02)
-    parent_obj.keyframe_insert("location", frame=mid_f)
-    parent_obj.keyframe_insert("rotation_euler", frame=mid_f)
-    parent_obj.keyframe_insert("scale", frame=mid_f)
+    parent_obj.keyframe_insert("location", frame=f_over)
+    parent_obj.keyframe_insert("rotation_euler", frame=f_over)
+    parent_obj.keyframe_insert("scale", frame=f_over)
 
-    # Crisp magnetic seat + micro-squash settle
+    # Crisp magnetic drop & micro-squash settle into exact frame slot
     parent_obj.location = (tx, ty, tz)
     parent_obj.rotation_euler = (0.0, 0.0, 0.0)
-    parent_obj.scale = (1.04, 1.04, 0.93)
+    parent_obj.scale = (1.03, 1.03, 0.94)
     parent_obj.keyframe_insert("location", frame=land_f)
     parent_obj.keyframe_insert("rotation_euler", frame=land_f)
     parent_obj.keyframe_insert("scale", frame=land_f)
     parent_obj.scale = (1.0, 1.0, 1.0)
     parent_obj.keyframe_insert("scale", frame=land_f + 3)
+
+    if parent_obj.animation_data and parent_obj.animation_data.action:
+        for fc in parent_obj.animation_data.action.fcurves:
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'BEZIER'
+
+
+def build_and_animate_final_hero_cube(
+    cubes_col, cinfo, target_pos, cube_dim, cube_size, cube_height,
+    abs_mat, sticker_cache, side_palette_hex, start_f, land_f, is_still, still_shot
+):
+    """
+    Real 3x3x3 Rubik's cube hero for the VERY LAST center slot in 9:16 Shorts!
+    Reverse-scrambles 5 real 90-degree layer turns from exact solved portrait stickers
+    into deterministic per-cubie quaternion keyframes -> ZERO gimbal lock, ZERO shard drift,
+    100% guaranteed to land on the exact solved Messi portrait face!
+    """
+    hero_root = bpy.data.objects.new("FinalHeroCubeRoot", None)
+    cubes_col.objects.link(hero_root)
+
+    tx, ty, tz = target_pos
+    sub_n = 3
+    sub_w = (cube_size * 0.985) / sub_n
+    sub_h = (cube_height * 0.985) / sub_n
+    sub_gap = sub_w * 0.018
+    body_bevel = sub_w * 0.042
+    tile_t = max(0.011, cube_size * 0.018)
+    tile_bevel = tile_t * 0.25
+
+    palette_mats = [make_sticker_material(hx, sticker_cache) for hx in side_palette_hex]
+    stickers_hex = cinfo["stickers"]
+    tiles_per_cubie = max(1, cube_dim // sub_n)
+    t_pitch = (sub_w * 0.93) / tiles_per_cubie
+    t_w = t_pitch * 0.91
+    t_start = -((tiles_per_cubie - 1) * t_pitch) / 2.0
+
+    rng = random.Random(202701)
+    cubies = []  # dict(obj, ix, iy, iz, base_pos)
+
+    for ix in range(sub_n):
+        for iy in range(sub_n):
+            for iz in range(sub_n):
+                lx = (ix - 1) * sub_w
+                ly = (iy - 1) * sub_w
+                lz = (iz - 1) * sub_h
+                bm = bmesh.new()
+                append_beveled_box(bm, sub_w - sub_gap, sub_w - sub_gap, sub_h - sub_gap, body_bevel, segments=1, mat_idx=0)
+                mat_list = [abs_mat]
+                mat_to_idx = {}
+
+                def get_mat_idx(m):
+                    if m.name not in mat_to_idx:
+                        mat_to_idx[m.name] = len(mat_list)
+                        mat_list.append(m)
+                    return mat_to_idx[m.name]
+
+                # Top face (+Z) carries the EXACT solved portrait sub-tiles!
+                if iz == 2:
+                    for ty_i in range(tiles_per_cubie):
+                        for tx_i in range(tiles_per_cubie):
+                            sx_full = min(cube_dim - 1, ix * tiles_per_cubie + tx_i)
+                            # iy=2 is top (+Y -> row 0), iy=0 is bottom (-Y -> row cube_dim-1)
+                            sy_full = min(cube_dim - 1, (sub_n - 1 - iy) * tiles_per_cubie + ty_i)
+                            hx = stickers_hex[sy_full * cube_dim + sx_full].upper()
+                            sm = make_sticker_material(hx, sticker_cache)
+                            midx = get_mat_idx(sm)
+                            pos = Matrix.Translation((t_start + tx_i * t_pitch, -(t_start + ty_i * t_pitch), (sub_h - sub_gap) * 0.5 + tile_t * 0.25))
+                            append_beveled_box(bm, t_w, t_w, tile_t, tile_bevel, segments=1, mat_idx=midx, transform=pos)
+
+                # Exposed outer Rubik's colored side stickers (bright vivid speedcube faces!)
+                face_specs = []
+                if iy == 0:
+                    face_specs.append((Matrix.Translation((0.0, -(sub_w - sub_gap) * 0.5 - tile_t * 0.22, 0.0)) @ Euler((math.pi / 2, 0.0, 0.0), 'XYZ').to_matrix().to_4x4(), 0))
+                if iy == 2:
+                    face_specs.append((Matrix.Translation((0.0, (sub_w - sub_gap) * 0.5 + tile_t * 0.22, 0.0)) @ Euler((-math.pi / 2, 0.0, 0.0), 'XYZ').to_matrix().to_4x4(), 1))
+                if ix == 0:
+                    face_specs.append((Matrix.Translation((-(sub_w - sub_gap) * 0.5 - tile_t * 0.22, 0.0, 0.0)) @ Euler((0.0, -math.pi / 2, math.pi / 2), 'XYZ').to_matrix().to_4x4(), 2))
+                if ix == 2:
+                    face_specs.append((Matrix.Translation(((sub_w - sub_gap) * 0.5 + tile_t * 0.22, 0.0, 0.0)) @ Euler((0.0, math.pi / 2, math.pi / 2), 'XYZ').to_matrix().to_4x4(), 3))
+                if iz == 0:
+                    face_specs.append((Matrix.Translation((0.0, 0.0, -(sub_h - sub_gap) * 0.5 - tile_t * 0.22)) @ Euler((math.pi, 0.0, 0.0), 'XYZ').to_matrix().to_4x4(), 4))
+
+                for fmat, fidx in face_specs:
+                    for ty_i in range(tiles_per_cubie):
+                        for tx_i in range(tiles_per_cubie):
+                            pm = palette_mats[(fidx + rng.randint(0, 1)) % len(palette_mats)]
+                            midx = get_mat_idx(pm)
+                            pos = fmat @ Matrix.Translation((t_start + tx_i * t_pitch, t_start + ty_i * t_pitch, 0.0))
+                            append_beveled_box(bm, t_w, t_w, tile_t, tile_bevel, segments=1, mat_idx=midx, transform=pos)
+
+                cmesh = bpy.data.meshes.new(f"HeroCubie_{ix}_{iy}_{iz}")
+                bm.to_mesh(cmesh)
+                bm.free()
+                for m in mat_list:
+                    cmesh.materials.append(m)
+                cobj = bpy.data.objects.new(f"HeroCubieObj_{ix}_{iy}_{iz}", cmesh)
+                cobj.parent = hero_root
+                cobj.rotation_mode = 'QUATERNION'
+                cobj.location = (lx, ly, lz)
+                cobj.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                cubes_col.objects.link(cobj)
+                cubies.append({"obj": cobj, "ix": ix, "iy": iy, "iz": iz, "base": Vector((lx, ly, lz))})
+
+    if is_still:
+        if still_shot == "final":
+            hero_root.location = (tx, ty, tz)
+            hero_root.rotation_euler = (0.0, 0.0, 0.0)
+            hero_root.scale = (1.0, 1.0, 1.0)
+        elif still_shot == "hook":
+            hero_root.hide_render = True
+            hero_root.hide_viewport = True
+        else:
+            # Show the hero cube floating bold in dead center mid-solve!
+            hero_root.location = (tx, ty, tz + cube_height * 1.55)
+            hero_root.rotation_euler = (0.28, -0.18, 0.14)
+            hero_root.scale = (1.22, 1.22, 1.22)
+        return hero_root
+
+    # Full animation timing: hide -> rise bold in center -> 5 crisp real 90° solving twists -> lock flush!
+    span_f = max(20, land_f - start_f)
+    rise_f = start_f + max(3, int(span_f * 0.16))
+    solve_end_f = start_f + max(rise_f - start_f + 10, int(span_f * 0.80))
+    hold_f = start_f + max(solve_end_f - start_f + 2, int(span_f * 0.88))
+
+    hero_root.location = (tx, ty, tz - cube_height * 0.5)
+    hero_root.rotation_euler = (0.42, -0.26, 0.22)
+    hero_root.scale = (0.001, 0.001, 0.001)
+    hero_root.keyframe_insert("location", frame=1)
+    hero_root.keyframe_insert("rotation_euler", frame=1)
+    hero_root.keyframe_insert("scale", frame=1)
+    if start_f > 2:
+        hero_root.keyframe_insert("location", frame=start_f - 1)
+        hero_root.keyframe_insert("scale", frame=start_f - 1)
+
+    hero_root.location = (tx, ty, tz + cube_height * 1.62)
+    hero_root.rotation_euler = (0.34, -0.22, 0.18)
+    hero_root.scale = (1.24, 1.24, 1.24)
+    hero_root.keyframe_insert("location", frame=rise_f)
+    hero_root.keyframe_insert("rotation_euler", frame=rise_f)
+    hero_root.keyframe_insert("scale", frame=rise_f)
+
+    hero_root.location = (tx, ty, tz + cube_height * 1.56)
+    hero_root.rotation_euler = (0.22, -0.10, 0.05)
+    hero_root.scale = (1.20, 1.20, 1.20)
+    hero_root.keyframe_insert("location", frame=solve_end_f)
+    hero_root.keyframe_insert("rotation_euler", frame=solve_end_f)
+    hero_root.keyframe_insert("scale", frame=solve_end_f)
+
+    hero_root.location = (tx, ty, tz + cube_height * 1.48)
+    hero_root.rotation_euler = (0.04, 0.0, 0.0)
+    hero_root.scale = (1.14, 1.14, 1.14)
+    hero_root.keyframe_insert("location", frame=hold_f)
+    hero_root.keyframe_insert("rotation_euler", frame=hold_f)
+    hero_root.keyframe_insert("scale", frame=hold_f)
+
+    # Final slam flush into the exact center hole!
+    hero_root.location = (tx, ty, tz)
+    hero_root.rotation_euler = (0.0, 0.0, 0.0)
+    hero_root.scale = (1.03, 1.03, 0.94)
+    hero_root.keyframe_insert("location", frame=land_f)
+    hero_root.keyframe_insert("rotation_euler", frame=land_f)
+    hero_root.keyframe_insert("scale", frame=land_f)
+    hero_root.scale = (1.0, 1.0, 1.0)
+    hero_root.keyframe_insert("scale", frame=land_f + 3)
+
+    # Bake 5 real 90° Rubik's slice turns BACKWARD from solved orientation!
+    # Forward play unscrambles the cube into exact solved Messi face right above center!
+    moves = [
+        ("Z", 2, math.pi * 0.5),
+        ("X", 2, -math.pi * 0.5),
+        ("Y", 0, math.pi * 0.5),
+        ("X", 0, math.pi * 0.5),
+        ("Z", 2, -math.pi * 0.5),
+    ]
+    n_moves = len(moves)
+    move_span = max(n_moves * 2, solve_end_f - rise_f)
+    step_f = move_span / n_moves
+
+    # Maintain current logical grid index + exact transform matrix starting from SOLVED at solve_end_f
+    state = []
+    for cb in cubies:
+        state.append({
+            "obj": cb["obj"],
+            "mat": Matrix.Translation(cb["base"]),
+            "idx": [cb["ix"], cb["iy"], cb["iz"]],
+        })
+
+    def insert_all_at(fnum):
+        for st in state:
+            loc, quat, _ = st["mat"].decompose()
+            st["obj"].location = loc
+            st["obj"].rotation_quaternion = quat
+            st["obj"].keyframe_insert("location", frame=fnum)
+            st["obj"].keyframe_insert("rotation_quaternion", frame=fnum)
+
+    # Keyframe exact SOLVED state from solve_end_f onward
+    insert_all_at(solve_end_f)
+    insert_all_at(land_f)
+
+    # Apply moves backward from solve_end_f down to rise_f!
+    for mi, (axis_name, layer_val, full_angle) in enumerate(moves):
+        m_end_f = int(round(solve_end_f - mi * step_f))
+        m_start_f = max(rise_f, int(round(solve_end_f - (mi + 1) * step_f)))
+        axis_idx = {"X": 0, "Y": 1, "Z": 2}[axis_name]
+        axis_vec = Vector((1.0 if axis_idx == 0 else 0.0, 1.0 if axis_idx == 1 else 0.0, 1.0 if axis_idx == 2 else 0.0))
+
+        active = [st for st in state if st["idx"][axis_idx] == layer_val]
+        # Intermediate quarter-step frames for silky smooth mechanical slice turn!
+        for frac in (0.5, 1.0):
+            f_sub = int(round(m_end_f - (m_end_f - m_start_f) * frac))
+            rot_m = Matrix.Rotation(full_angle * frac, 4, axis_vec)
+            for st in state:
+                cur_m = (rot_m @ st["mat"]) if st in active else st["mat"]
+                loc, quat, _ = cur_m.decompose()
+                st["obj"].location = loc
+                st["obj"].rotation_quaternion = quat
+                st["obj"].keyframe_insert("location", frame=f_sub)
+                st["obj"].keyframe_insert("rotation_quaternion", frame=f_sub)
+
+        # Commit exact 90° scramble step into active cubies' logical grid coords
+        rot_full = Matrix.Rotation(full_angle, 4, axis_vec)
+        for st in active:
+            st["mat"] = rot_full @ st["mat"]
+            ix, iy, iz = st["idx"]
+            pos_rel = rot_full @ Vector((ix - 1, iy - 1, iz - 1))
+            st["idx"] = [int(round(pos_rel.x)) + 1, int(round(pos_rel.y)) + 1, int(round(pos_rel.z)) + 1]
+
+    # Hold scrambled orientation cleanly from frame 1 through rise_f
+    insert_all_at(1)
+    insert_all_at(rise_f)
+    return hero_root
 
 def animate_cube_long_pov(parent_obj, cinfo, slot_local_pos, frame_work_offset_x, fps, cube_height, is_still, still_shot, hero_cutoff_idx):
     sx_slot, sy_slot, tz = slot_local_pos
@@ -1179,7 +1427,7 @@ def build_scene(scene_data, is_still, still_shot):
 
     # Build 4 master reusable sharp 6-sided Rubik's cube meshes once!
     master_variants, _face_span, cell_pitch, tile_w, tile_t, tile_bevel, start_u = build_master_cube_variants(
-        cube_dim, cube_size, cube_height, abs_mat, sticker_cache, side_palette_hex, count=4
+        cube_dim, cube_size, cube_height, abs_mat, sticker_cache, side_palette_hex, count=4, is_shorts=(not is_long)
     )
     z_top_tile = cube_height / 2.0 + tile_t * 0.28
     z_cube_rest = cube_height / 2.0 + 0.05
@@ -1196,6 +1444,16 @@ def build_scene(scene_data, is_still, still_shot):
         c = int(cinfo["c"])
         sx_slot = (c - (cols - 1) / 2.0) * pitch
         sy_slot = ((rows - 1) / 2.0 - r) * pitch
+
+        if not is_long and (bool(cinfo.get("isFinalHero", False)) or idx == n_cubes - 1):
+            start_f = max(1, int(round(float(cinfo["startSec"]) * fps)))
+            land_f = max(start_f + 16, int(round(float(cinfo["landSec"]) * fps)))
+            build_and_animate_final_hero_cube(
+                cubes_col, cinfo, (sx_slot, sy_slot, z_cube_rest),
+                cube_dim, cube_size, cube_height, abs_mat, sticker_cache, side_palette_hex,
+                start_f, land_f, is_still, still_shot,
+            )
+            continue
 
         v_idx = int(cinfo.get("sideVariant", idx % len(master_variants))) % len(master_variants)
         parent = bpy.data.objects.new(f"Cube_{r}_{c}", master_variants[v_idx])
@@ -1326,23 +1584,28 @@ def build_scene(scene_data, is_still, still_shot):
                             kp.interpolation = 'BEZIER'
         return scene
 
-    # ---------- 9:16 SHORTS CAMERA RIG (straight overhead, white studio, physical 3D print above centered frame!) ----------
-    total_stack_h = (board_h + frame_thick * 2) + 1.05 + board_h
-    print_top_y = board_h * 0.5 + frame_thick + 1.05 + board_h
+    # ---------- 9:16 SHORTS CAMERA RIG (bold close tilted 3/4 view matching Bengal Tiger viral Shorts!) ----------
+    outer_w = board_w + frame_thick * 2
+    print_h_eff = board_h * 0.98
+    print_gap_eff = 1.05
+    print_top_y = board_h * 0.5 + frame_thick + print_gap_eff + print_h_eff
     frame_bot_y = -(board_h * 0.5 + frame_thick)
-    center_y = (print_top_y + frame_bot_y) * 0.5
-    hero_z = max(total_stack_h * 1.48, (board_w + frame_thick * 2) * 2.55) + 3.2
-    cam_pos = (0.0, center_y - 0.02, hero_z)
-    cam_tgt = (0.0, center_y, 0.42)
+    # Mathematically tuned so the foreground frame fills ~86% width with crisp tilted 3D walls
+    # and clean top/bottom breathing room for "CLOSE YOUR / EYES 90%"!
+    center_y = frame_bot_y + (print_top_y - frame_bot_y) * 0.495
+    tilt_rad = math.radians(18.0)
+    cam_dist = max(outer_w * 2.11, (print_top_y - frame_bot_y) * 1.04)
+    cam_pos = (0.0, center_y - math.sin(tilt_rad) * cam_dist, 0.35 + math.cos(tilt_rad) * cam_dist)
+    cam_tgt = (0.0, center_y, 0.38)
 
     if is_still:
-        # Show spiral-in progress across the 3 storyboard stills (outer ring -> inner ring closing -> final reveal)
+        # Show center-emerge spiral progress across storyboard stills (outer ring -> mid hero -> final reveal)
         n_all = len(scene_data["cubes"])
         cutoff = n_all
         if still_shot == "hook":
-            cutoff = max(1, int(n_all * 0.36))
+            cutoff = max(1, int(n_all * 0.38))
         elif still_shot != "final":
-            cutoff = max(1, int(n_all * 0.84))
+            cutoff = max(1, int(n_all * 0.88))
         for idx_s, cinfo_s in enumerate(scene_data["cubes"]):
             obj_name = f"Cube_{int(cinfo_s['r'])}_{int(cinfo_s['c'])}"
             obj = bpy.data.objects.get(obj_name)
@@ -1352,10 +1615,12 @@ def build_scene(scene_data, is_still, still_shot):
                 for ch in obj.children:
                     ch.hide_render = True
                     ch.hide_viewport = True
-        create_camera_with_target("MainCam", cam_pos, cam_tgt, lens=36.0)
+        cam_s, _ = create_camera_with_target("MainCam", cam_pos, cam_tgt, lens=54.0)
+        cam_s.data.sensor_fit = 'HORIZONTAL'
         return scene
 
-    cam, tgt = create_camera_with_target("MainCam", cam_pos, cam_tgt, lens=36.0)
+    cam, tgt = create_camera_with_target("MainCam", cam_pos, cam_tgt, lens=54.0)
+    cam.data.sensor_fit = 'HORIZONTAL'
     solve_end_f = max(12, int(round(float(scene_data["solveEndSec"]) * fps)))
     outro_start_f = max(solve_end_f + 8, int(round(float(scene_data["outroStartSec"]) * fps)))
     total_f = int(scene_data["totalFrames"])
@@ -1367,9 +1632,9 @@ def build_scene(scene_data, is_still, still_shot):
     cam.keyframe_insert("location", frame=solve_end_f)
     tgt.keyframe_insert("location", frame=solve_end_f)
 
-    # Gentle crisp zoom-in pulse on the center reveal!
-    cam.location = (0.0, center_y - 0.02, hero_z * 0.965)
-    tgt.location = (0.0, center_y, 0.42)
+    # Gentle crisp zoom-in pulse right when the final center cube locks home!
+    cam.location = (0.0, center_y - math.sin(tilt_rad) * cam_dist * 0.96, 0.35 + math.cos(tilt_rad) * cam_dist * 0.96)
+    tgt.location = cam_tgt
     cam.keyframe_insert("location", frame=outro_start_f)
     tgt.keyframe_insert("location", frame=outro_start_f)
     cam.keyframe_insert("location", frame=total_f)
